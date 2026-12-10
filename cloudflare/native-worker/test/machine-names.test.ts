@@ -98,3 +98,28 @@ it("keeps the newest source identity when an earlier concurrent batch writes las
     });
   });
 });
+
+it("shows Cote usage and source health under the cote label", async () => {
+  const day = "2026-09-23";
+  const machine = "r730-2xx12k2";
+  const [, linux] = collectModelPayloads(day);
+  await withWorker({ now: `${day}T12:05:00+08:00` }, async ({ fetchRaw }) => {
+    const ingest = await fetchRaw({
+      method: "POST", path: "/ingest", auth: true,
+      body: { ...linux, machine, host: machine },
+    });
+    expect(ingest.status).toBe(200);
+
+    const response = await fetchRaw({
+      method: "GET", path: `/api/mobile/summary?period=week&machine=${machine}`, auth: true,
+    });
+    expect(response.status).toBe(200);
+    const summary = JSON.parse(response.body.toString());
+    expect(summary.breakdown.by_machine).toEqual([
+      expect.objectContaining({ id: machine, label: "cote", tokens: 350, source_ids: [linux.source_id] }),
+    ]);
+    expect(summary.sources).toContainEqual(expect.objectContaining({
+      source_id: linux.source_id, machine, display_name: `cote · ${linux.os_user}`,
+    }));
+  });
+});
