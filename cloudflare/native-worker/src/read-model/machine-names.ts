@@ -7,6 +7,7 @@ const machineNames = new Map<string, string>([
   ["wangzhipengdeMacBook-Air.local", "MacBook Air"],
   ["wangzhipengdeMacBook-Air", "MacBook Air"],
   ["tz", "TZ"],
+  ["r730-2xx12k2", "cote"],
 ]);
 
 export function machineDisplayName(value: unknown): string {
