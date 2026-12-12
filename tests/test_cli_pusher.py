@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from datetime import datetime
 from unittest.mock import patch
 
 from ai_usage_widget import cli
+from ai_usage_widget.lock import FileLock
 
 
 class TestCliPusher(unittest.TestCase):
@@ -55,7 +58,7 @@ class TestCliPusher(unittest.TestCase):
             if os.path.exists(path):
                 os.remove(path)
 
-    def test_push_command_rejects_existing_lock_file(self) -> None:
+    def test_push_command_rejects_while_another_run_holds_the_lock(self) -> None:
         config_data = {
             "schema_version": 1,
             "source_id": "mac-local",
@@ -75,9 +78,13 @@ class TestCliPusher(unittest.TestCase):
                 json.dump(config_data, handle)
             os.close(lock_fd)
 
-            code = cli.main(["push", "--config", config_path, "--lock-file", lock_path])
+            stderr = io.StringIO()
+            with FileLock(lock_path), patch.object(cli, "DevicePusher") as pusher, redirect_stderr(stderr):
+                code = cli.main(["push", "--config", config_path, "--lock-file", lock_path])
 
             self.assertEqual(code, 1)
+            self.assertEqual(json.loads(stderr.getvalue())["error_type"], "lock_already_held")
+            pusher.assert_not_called()
         finally:
             for path in [config_path, lock_path]:
                 if os.path.exists(path):

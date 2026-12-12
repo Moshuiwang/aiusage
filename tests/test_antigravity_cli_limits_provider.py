@@ -93,6 +93,36 @@ class TestAntigravityCliLimitsProvider(unittest.TestCase):
         self.assertEqual([window.window for window in self.provider.collect()], ["session", "week"])
 
     @patch("subprocess.run")
+    def test_unstarted_window_without_reset_does_not_hide_the_other_windows(self, run) -> None:
+        # agy 1.5.29：窗口从未使用时剩余 100% 且重置时间为空；不编造重置时间，只略过该窗口。
+        result = _native_result()
+        rows = result["response"].splitlines()
+        rows[3] = "Claude and GPT models\tFive Hour Limit Remaining\t100%\t"
+        result["response"] = "\n".join(rows[:4]) + "\n"
+        run.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps(result), stderr="")
+        self.assertEqual(
+            [window.window for window in self.provider.collect()], ["session", "week", "claude_gpt_week"]
+        )
+
+    @patch("subprocess.run")
+    def test_rejects_missing_reset_when_usage_exists_or_nothing_is_left(self, run) -> None:
+        result = _native_result()
+        rows = result["response"].splitlines()
+        used = [*rows[:3], "Claude and GPT models\tFive Hour Limit Remaining\t99%\t"]
+        unstarted = [
+            "Gemini Models\tWeekly Limit Remaining\t100%\t",
+            "Gemini Models\tFive Hour Limit Remaining\t100%\t",
+        ]
+        duplicated = [*rows[:2], unstarted[1]]
+        for response in (used, unstarted, duplicated):
+            with self.subTest(response=response):
+                run.return_value = subprocess.CompletedProcess(
+                    [], 0, stdout=json.dumps(dict(result, response="\n".join(response))), stderr=""
+                )
+                with self.assertRaises(LimitContractError):
+                    self.provider.collect()
+
+    @patch("subprocess.run")
     def test_push_limits_sends_one_batch_without_exposing_ingest_credentials_to_agy(self, run) -> None:
         run.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps(_native_result()), stderr="")
         with tempfile.TemporaryDirectory() as directory:
