@@ -81,18 +81,25 @@ def _parse_cli_quota(raw: str, *, observed_at: str) -> list[LimitWindow]:
         raise LimitContractError("limit_schema_invalid", "Antigravity CLI quota report did not prove a zero-turn command")
 
     windows: dict[str, LimitWindow] = {}
+    reported: set[str] = set()
     for line in envelope["response"].splitlines():
         columns = line.split("\t")
         if len(columns) != 4:
             raise LimitContractError("limit_schema_invalid", "Antigravity CLI quota row has an unexpected shape")
         group, label, percent, reset_at = columns
         definition = _WINDOWS.get((group, label))
-        if definition is None or not _PERCENT.fullmatch(percent) or not _RESET.fullmatch(reset_at):
+        if definition is None or not _PERCENT.fullmatch(percent):
             raise LimitContractError("limit_schema_invalid", "Antigravity CLI quota row has unexpected fields")
         window, duration = definition
-        if window in windows:
+        if window in reported:
             raise LimitContractError("limit_schema_invalid", "Antigravity CLI quota report duplicated a window")
+        reported.add(window)
         remaining = float(percent[:-1])
+        if not reset_at and remaining == 100.0:
+            # 窗口尚未开始计时，官方不给重置时间：不编造时间，也不连累其他有效窗口。
+            continue
+        if not _RESET.fullmatch(reset_at):
+            raise LimitContractError("limit_schema_invalid", "Antigravity CLI quota row has unexpected fields")
         windows[window] = parse_limit_window(
             {
                 "provider": "antigravity",
@@ -108,6 +115,8 @@ def _parse_cli_quota(raw: str, *, observed_at: str) -> list[LimitWindow]:
             }
         )
 
-    if not {"session", "week"} <= windows.keys() or ("claude_gpt_session" in windows) != ("claude_gpt_week" in windows):
+    if not {"session", "week"} <= reported or ("claude_gpt_session" in reported) != ("claude_gpt_week" in reported):
         raise LimitContractError("limit_schema_invalid", "Antigravity CLI quota report has an incomplete window pair")
+    if not windows:
+        raise LimitContractError("limit_schema_invalid", "Antigravity CLI quota report has no window with a reset time")
     return [windows[window] for window, _ in _WINDOWS.values() if window in windows]

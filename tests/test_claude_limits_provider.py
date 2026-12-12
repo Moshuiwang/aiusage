@@ -4,6 +4,7 @@ import json
 import unittest
 from pathlib import Path
 
+from ai_usage_widget.limits import LimitContractError
 from ai_usage_widget.claude_limits_provider import (
     ClaudeLimitsProvider,
     ClaudeProviderError,
@@ -160,6 +161,51 @@ class TestClaudeLimitsProvider(unittest.TestCase):
         self.assertEqual(windows[0].reset_at, "2026-08-02T23:59:00+00:00")
         self.assertEqual(windows[1].reset_at, "2026-08-03T14:00:00+00:00")
         self.assertTrue(all(w.is_official for w in windows))
+
+    def test_cli_new_format_accepts_elapsed_segment_before_reset(self) -> None:
+        # Claude CLI 2.1.346 在百分比与重置时间之间插入了窗口进度。
+        text = (
+            "You are currently using your subscription to power your Claude Code usage\n\n"
+            "Current session: 28% used · 3h 36m of 5h · resets Dec 12, 9am (UTC)\n"
+            "Current week (all models): 78% used · day 7 of 7 · resets Dec 12, 6pm (UTC)\n"
+            "Current week (Fable): 65% used · resets Dec 12, 6pm (UTC)\n"
+        )
+
+        windows = parse_claude_cli_usage(text, observed_at="2026-12-12T07:36:00+00:00")
+
+        self.assertEqual([w.window for w in windows], ["session", "week"])
+        self.assertEqual([w.used_percent for w in windows], [28.0, 78.0])
+        self.assertEqual(windows[0].reset_at, "2026-12-12T09:00:00+00:00")
+        self.assertEqual(windows[1].reset_at, "2026-12-12T18:00:00+00:00")
+        self.assertTrue(all(w.is_official for w in windows))
+
+    def test_cli_new_format_never_borrows_reset_from_another_line(self) -> None:
+        text = (
+            "Current session: 28% used · 3h 36m of 5h\n"
+            "Current week (all models): 78% used · day 7 of 7 · resets Dec 12, 6pm (UTC)\n"
+        )
+
+        with self.assertRaises(LimitContractError):
+            parse_claude_cli_usage(text, observed_at="2026-12-12T07:36:00+00:00")
+
+    def test_cli_new_format_never_borrows_reset_from_a_bulleted_next_line(self) -> None:
+        text = (
+            "Current session: 28% used\n"
+            "• Current week (all models): 78% used · resets Dec 12, 6pm (UTC)\n"
+        )
+
+        with self.assertRaises(LimitContractError):
+            parse_claude_cli_usage(text, observed_at="2026-12-12T07:36:00+00:00")
+
+    def test_cli_new_format_never_reports_a_single_model_as_the_weekly_total(self) -> None:
+        text = (
+            "Current session: 28% used · 3h 36m of 5h · resets Dec 12, 9am (UTC)\n"
+            "Current week (all models): 78% used · day 7 of 7\n"
+            "Current week (Fable): 65% used · resets Dec 12, 6pm (UTC)\n"
+        )
+
+        with self.assertRaises(LimitContractError):
+            parse_claude_cli_usage(text, observed_at="2026-12-12T07:36:00+00:00")
 
     def test_cli_limit_message_next_day_when_reset_time_already_passed(self) -> None:
         windows = parse_claude_cli_usage(

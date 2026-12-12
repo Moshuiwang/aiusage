@@ -29,14 +29,15 @@ _CLI_WINDOW_PATTERNS = (
     ("week", re.compile(r"weekly\s+window:\s*([0-9]+(?:\.[0-9]+)?)%\s+used,\s*resets\s+at\s*([^,\s]+),\s*duration\s+([0-9]+)\s+minutes", re.IGNORECASE)),
 )
 # New format: "Current session: 35% used · resets Jun 19 at 6:09pm (Asia/Shanghai)"
+# CLI 2.1.346 起中间可能多出进度段："28% used · 3h 36m of 5h · resets Dec 12, 9am (UTC)"；只在同一行内略过。
 _CLI_NEW_WINDOW_PATTERNS = (
     ("session", 300, re.compile(
-        r"Current\s+session:\s*([0-9]+(?:\.[0-9]+)?)%\s+used\s*[·•]\s*resets\s+"
+        r"Current\s+session:\s*([0-9]+(?:\.[0-9]+)?)%[^\S\n]+used[^\S\n]*[·•](?:[^·•\n]*[·•])*[^\S\n]*resets\s+"
         r"([A-Za-z]+\s+[0-9]+(?:,\s+[0-9]{4})?\s*(?:at|,)\s*[0-9]+(?::[0-9]+)?\s*[ap]m)\s*\(([^)]+)\)",
         re.IGNORECASE,
     )),
     ("week", 10080, re.compile(
-        r"Current\s+week(?:\s+\([^)]+\))?:\s*([0-9]+(?:\.[0-9]+)?)%\s+used\s*[·•]\s*resets\s+"
+        r"Current\s+week(?:\s+\(all\s+models\))?:\s*([0-9]+(?:\.[0-9]+)?)%[^\S\n]+used[^\S\n]*[·•](?:[^·•\n]*[·•])*[^\S\n]*resets\s+"
         r"([A-Za-z]+\s+[0-9]+(?:,\s+[0-9]{4})?\s*(?:at|,)\s*[0-9]+(?::[0-9]+)?\s*[ap]m)\s*\(([^)]+)\)",
         re.IGNORECASE,
     )),

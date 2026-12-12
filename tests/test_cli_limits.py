@@ -15,6 +15,7 @@ from ai_usage_widget.account_fingerprint import AccountProfile, compute_account_
 from ai_usage_widget.limits import parse_limit_window
 from ai_usage_widget.limits_config import parse_limits_config
 from ai_usage_widget.limits_runtime import FixtureLimitsProvider
+from ai_usage_widget.lock import FileLock
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -574,13 +575,10 @@ class TestCliLimits(unittest.TestCase):
             self.assertEqual(item["status"], "ok")
             self.assertEqual(item["windows_collected"], 1)
 
-    def test_push_limits_rejects_existing_lock_file(self) -> None:
+    def test_push_limits_rejects_while_another_run_holds_the_lock(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             lock_path = os.path.join(tmpdir, "limits-push.lock")
-            with open(lock_path, "w", encoding="utf-8") as handle:
-                handle.write("already-running")
-
-            code = cli.main([
+            argv = [
                 "push-limits",
                 "--provider-fixture",
                 str(FIXTURES / "limits_runtime_fixture.json"),
@@ -589,9 +587,10 @@ class TestCliLimits(unittest.TestCase):
                 "--dry-run",
                 "--lock-file",
                 lock_path,
-            ])
-
-        self.assertEqual(code, 1)
+            ]
+            with FileLock(lock_path):
+                self.assertEqual(cli.main(argv), 1)
+            self.assertEqual(cli.main(argv), 0)
 
 
 class TestAccountFingerprintsForLimitsWindows(unittest.TestCase):
