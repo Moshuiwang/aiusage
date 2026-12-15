@@ -216,6 +216,7 @@ public extension MobileSummary {
 }
 
 public struct MobilePeriod: Codable, Equatable, Sendable {
+    public var apiValue: APIValue? = nil
     public let id: String
     public let date: String?
     public let startDate: String?
@@ -238,6 +239,7 @@ public struct MobilePeriod: Codable, Equatable, Sendable {
         case outputTokens = "output_tokens"
         case cacheTokens = "cache_tokens"
         case cacheRatio = "cache_ratio"
+        case apiValue = "api_value"
         case machine
         case account
     }

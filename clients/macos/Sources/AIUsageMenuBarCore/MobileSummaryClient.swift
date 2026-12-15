@@ -5,6 +5,7 @@ public struct MobileSummaryClientConfig: Equatable, Sendable {
     public let bearerToken: String?
     public let period: String
     public let offset: Int
+    public var includeAPIValue = false
     public let usesClientStatistics: Bool
     public let timezone: String?
 
@@ -66,8 +67,18 @@ public struct MobileSummaryClient {
         throw MobileSummaryClientError.invalidResponse
     }
 
+    public func loadPlanValue() async throws -> PlanValueResponse {
+        var request = authorizedRequest(config.baseURL.appendingPathComponent("api/plan-value"))
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.timeoutInterval = 20
+        return try await fetch(request, as: PlanValueResponse.self)
+    }
+
     private func loadOnce() async throws -> MobileSummary {
-        let request = try makeRequest()
+        try await fetch(makeRequest(), as: MobileSummary.self)
+    }
+
+    private func fetch<T: Decodable>(_ request: URLRequest, as type: T.Type) async throws -> T {
         let (data, response) = try await transport.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw MobileSummaryClientError.invalidResponse
@@ -75,7 +86,7 @@ public struct MobileSummaryClient {
         guard (200..<300).contains(httpResponse.statusCode) else {
             throw MobileSummaryClientError.statusCode(httpResponse.statusCode)
         }
-        return try decoder.decode(MobileSummary.self, from: data)
+        return try decoder.decode(type, from: data)
     }
 
     private func makeRequest() throws -> URLRequest {
@@ -90,11 +101,16 @@ public struct MobileSummaryClient {
                 query.append(URLQueryItem(name: "timezone", value: timezone))
             }
         }
+        if config.includeAPIValue { query.append(URLQueryItem(name: "value", value: "usd")) }
         components.queryItems = query
         guard let url = components.url else {
             throw MobileSummaryClientError.invalidURL
         }
 
+        return authorizedRequest(url)
+    }
+
+    private func authorizedRequest(_ url: URL) -> URLRequest {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")

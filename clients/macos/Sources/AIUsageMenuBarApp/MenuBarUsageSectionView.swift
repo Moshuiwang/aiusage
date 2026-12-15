@@ -5,6 +5,7 @@ import SwiftUI
 struct MenuBarUsageSectionView: View {
     @ObservedObject var model: MenuBarAppModel
     @Binding var periodMenuOpen: Bool
+    var onPlanValue: (() -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var menuMode: String = "week"
@@ -51,20 +52,31 @@ struct MenuBarUsageSectionView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(Color(nsColor: .secondaryLabelColor))
                 Spacer(minLength: 0)
+                if let onPlanValue {
+                    Button(action: onPlanValue) {
+                        HStack(spacing: 4) {
+                            Text("套餐价值").font(.system(size: 11, weight: .semibold))
+                            Image(systemName: "chevron.right").font(.system(size: 8, weight: .semibold))
+                        }
+                        .fixedSize()
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .foregroundStyle(selectedRowTextColor)
+                        .background(selectedRowBackgroundColor, in: Capsule())
+                    }
+                    .buttonStyle(.hoverHighlight(Capsule()))
+                }
             }
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(model.state.heroTotalText)
-                    .font(.system(size: 36, weight: .bold, design: .rounded))
-                    .tracking(-1)
-                    .monospacedDigit()
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.6)
-                Text(model.state.tokenBreakdownText)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+                let value = model.summary.period.apiValue
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    metric("Token 用量", model.state.heroTotalText, alignment: .leading)
+                        .help(model.state.tokenBreakdownText)
+                    metric("API 估值", value?.total.dollars ?? "—", alignment: .trailing)
+                        .help(value.map { $0.total.helpText + "\n参考价核对日期 " + $0.reviewed } ?? "暂无估值")
+                }
+                .padding(.vertical, 4)
                 if let reason = model.usageIncompleteText {
                     Text(reason)
                         .font(.system(size: 11))
@@ -76,8 +88,20 @@ struct MenuBarUsageSectionView: View {
                 bars: model.state.trendBars,
                 legendTotals: model.state.trendLegendTotals,
                 ceilingFraction: model.state.trendCeilingFraction,
-                ceilingText: model.state.trendRefCeilingText
+                ceilingText: model.state.trendRefCeilingText,
+                midpointText: model.state.trendMidpointText
             )
+            if let providers = model.summary.period.apiValue?.total.providers, !providers.isEmpty {
+                Divider()
+                HStack {
+                    Text("订阅厂商")
+                    Spacer()
+                    Text("Token")
+                    Text("美元").frame(width: 68, alignment: .trailing)
+                }
+                .font(.caption).foregroundStyle(.secondary)
+                ProviderValueList(providers: providers)
+            }
         }
         .padding(12)
         .background(cardBackground)
@@ -91,6 +115,18 @@ struct MenuBarUsageSectionView: View {
         .onChange(of: model.selectedOffset) { _, _ in refreshCurrentRowCache() }
         // 跨天后同一 selection 的标题/日期会变，随 summary 更新重算。
         .onChange(of: model.state.dateRangeText) { _, _ in refreshCurrentRowCache() }
+    }
+
+    private func metric(_ title: String, _ amount: String, alignment: HorizontalAlignment) -> some View {
+        VStack(alignment: alignment, spacing: 2) {
+            Text(title).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+            Text(amount)
+                .font(.system(size: 31, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .lineLimit(1)
+                .minimumScaleFactor(0.62)
+        }
+        .frame(maxWidth: .infinity, alignment: alignment == .leading ? .leading : .trailing)
     }
 
     private func refreshCurrentRowCache() {

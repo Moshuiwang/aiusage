@@ -69,6 +69,19 @@ public enum PeriodMenuBuilder {
         }
     }
 
+    public static func isClosedSnapshot(_ cached: CachedMenuSummary, selection: MenuPeriodSelection, now: Date) -> Bool {
+        let summary = cached.summary
+        guard selection.offset < 0, summary.usageIncompleteReason == nil,
+              matches(summary, selection: selection, now: now) else { return false }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = summary.timezone.flatMap(TimeZone.init(identifier:)) ?? TimeZone(identifier: "Asia/Shanghai")!
+        let bounds = periodBounds(periodID: selection.periodID, offset: selection.offset,
+                                  today: calendar.startOfDay(for: now), calendar: calendar)
+        let reportedEnd = selection.periodID == "today" ? summary.period.date ?? summary.period.endDate : summary.period.endDate
+        return reportedEnd == dayString(bounds.end, calendar: calendar)
+            && calendar.startOfDay(for: cached.fetchedAt) > bounds.end
+    }
+
     public static func matches(_ summary: MobileSummary, selection: MenuPeriodSelection, now: Date) -> Bool {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = summary.timezone.flatMap(TimeZone.init(identifier:)) ?? TimeZone(identifier: "Asia/Shanghai")!

@@ -10,6 +10,7 @@ import { acquireWorker } from "./golden/harness";
 import { fixedNow, timezone, token } from "./golden/paths";
 
 const fpA = "fp:claude:35f06f61d06d4aa38b8a3b94";
+const fpB = "fp:claude:aaaaaaaaaaaaaaaaaaaaaaaa";
 
 function window(observedAt: string, account?: unknown): Record<string, unknown> {
   return {
@@ -48,6 +49,29 @@ async function rows(db: D1Database) {
 }
 
 describe("额度上报的账户资料", () => {
+  it("历史按每次观测保留账户、套餐和重置时间变化，重复观测按小时节流", async () => {
+    const { mf, db } = await acquireWorker({ AIUSAGE_NOW: fixedNow, AIUSAGE_TIMEZONE: timezone });
+    const accountA = { fingerprint: fpA, plan: "max_5x" };
+    const accountB = { fingerprint: fpB, plan: "max_5x" };
+    const times = ["00:00", "00:05", "00:10", "00:15", "00:20", "00:25", "01:30"]
+      .map((time) => `2026-06-05T${time}:00+08:00`);
+    const observations = [
+      window(times[0], accountA), window(times[1], accountA), window(times[2], accountB),
+      window(times[3], { ...accountB, plan: "max_20x" }),
+      { ...window(times[4], { ...accountB, plan: "max_20x" }), reset_at: "2026-06-19T00:00:00+08:00" },
+      window(times[5]), window(times[6]),
+    ];
+    for (let i = 0; i < times.length; i++) expect((await post(mf, times[i], [observations[i]])).status).toBe(200);
+    const history = (await db.prepare("SELECT observed_at, account_fingerprint, plan, reset_at FROM limit_window_history ORDER BY observed_at").all()).results;
+    expect(history).toEqual([
+      { observed_at: times[0], account_fingerprint: fpA, plan: "max_5x", reset_at: "2026-06-12T00:00:00+08:00" },
+      { observed_at: times[2], account_fingerprint: fpB, plan: "max_5x", reset_at: "2026-06-12T00:00:00+08:00" },
+      { observed_at: times[3], account_fingerprint: fpB, plan: "max_20x", reset_at: "2026-06-12T00:00:00+08:00" },
+      { observed_at: times[4], account_fingerprint: fpB, plan: "max_20x", reset_at: "2026-06-19T00:00:00+08:00" },
+      { observed_at: times[5], account_fingerprint: null, plan: null, reset_at: "2026-06-12T00:00:00+08:00" },
+      { observed_at: times[6], account_fingerprint: null, plan: null, reset_at: "2026-06-12T00:00:00+08:00" },
+    ]);
+  });
   it("写入来源→账户对应和账户资料，且额度窗口照常写入", async () => {
     const { mf, db } = await acquireWorker({ AIUSAGE_NOW: fixedNow, AIUSAGE_TIMEZONE: timezone });
     const t0 = "2026-06-05T00:00:00+08:00";

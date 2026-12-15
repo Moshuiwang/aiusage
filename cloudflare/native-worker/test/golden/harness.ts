@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { build } from "esbuild";
 import { Miniflare } from "miniflare";
-import { schemaPath, timezone, token, workerEntryPath } from "./paths";
+import { repoRoot, schemaPath, timezone, token, workerEntryPath } from "./paths";
 
 /** 一个进程里只 bundle 一次：13 个 provider slots 场景各 bundle 一遍会让生成慢一个量级。 */
 let bundlePromise: Promise<string> | null = null;
@@ -82,6 +82,7 @@ export async function acquireWorker(bindings: Record<string, string> = {}): Prom
       });
       const db = await mf.getD1Database("AIUSAGE_DB");
       await applySqlText(db, await readFile(schemaPath, "utf8"));
+      await applySqlText(db, await readFile(path.join(repoRoot, "cloudflare/migrations/0017_limit_history_account.sql"), "utf8"));
       return { mf, db };
     })();
     workerPool.set(key, pooled);
@@ -180,6 +181,7 @@ async function dispatch(mf: Miniflare, request: RawRequest): Promise<RawResponse
 
 export async function applySchema(db: D1Database): Promise<void> {
   await applySqlText(db, await readFile(schemaPath, "utf8"));
+  await applySqlText(db, await readFile(path.join(repoRoot, "cloudflare/migrations/0017_limit_history_account.sql"), "utf8"));
   await resetDatabase(db);
 }
 

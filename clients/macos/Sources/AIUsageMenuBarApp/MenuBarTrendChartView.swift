@@ -1,7 +1,7 @@
 import AIUsageMenuBarCore
 import SwiftUI
 
-/// #177：按 Agent 堆叠的趋势柱状图——顶部虚线参考线 + 最大值标签，悬停联动图例。
+/// 按 Agent 堆叠的趋势柱状图，顶部和半高处显示虚线，悬停联动图例。
 /// 性能第二步：hoveredBar 下沉到本视图自己持有（SwiftUI 官方建议：状态放在消费它的最小
 /// 子视图），鼠标移动不再写 Popover 顶层 @State 触发整棵树重求值。hoverLocation 只服务过
 /// 已删除的柱上小浮层，随之一起删除。
@@ -10,6 +10,7 @@ struct MenuBarTrendChartView: View {
     let legendTotals: [MenuTrendSegment]
     let ceilingFraction: Double
     let ceilingText: String
+    let midpointText: String
     @State private var hoveredBar: MenuTrendBar?
 
     private let chartHeight: CGFloat = 92
@@ -22,16 +23,15 @@ struct MenuBarTrendChartView: View {
             GeometryReader { geo in
                 ZStack(alignment: .top) {
                     Canvas { ctx, size in
-                        var path = Path()
-                        var x: CGFloat = 4
-                        while x < size.width {
-                            path.move(to: CGPoint(x: x, y: 0.5))
-                            path.addLine(to: CGPoint(x: min(x + 3, size.width), y: 0.5))
-                            x += 5
+                        for y in [0.5, size.height / 2 + 0.5] {
+                            var path = Path()
+                            path.move(to: CGPoint(x: 4, y: y))
+                            path.addLine(to: CGPoint(x: size.width, y: y))
+                            ctx.stroke(path, with: .color(Color.primary.opacity(y < 1 ? 0.16 : 0.12)),
+                                       style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
                         }
-                        ctx.stroke(path, with: .color(Color.primary.opacity(0.16)), lineWidth: 1)
                     }
-                    .frame(height: 1)
+                    .frame(height: chartHeight)
 
                     Text(ceilingText)
                         .font(.system(size: 9.5))
@@ -52,6 +52,16 @@ struct MenuBarTrendChartView: View {
                         }
                     }
 
+                    if !midpointText.isEmpty {
+                        Text(midpointText)
+                            .font(.system(size: 9.5).monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 2)
+                            .background(.background, in: RoundedRectangle(cornerRadius: 2))
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                            .offset(y: chartHeight / 2 - 12)
+                    }
+
                     Color.clear
                         .frame(height: chartHeight)
                         .contentShape(Rectangle())
@@ -70,7 +80,20 @@ struct MenuBarTrendChartView: View {
             }
             .frame(height: chartHeight + axisGap + axisHeight)
 
-            legendRow
+            if let hoveredBar, !hoveredBar.isFuture {
+                legendRow
+            } else {
+                HStack(spacing: 14) {
+                    ForEach(MenuTrendProvider.allCases.filter { $0 != .unknown }, id: \.rawValue) { provider in
+                        HStack(spacing: 5) {
+                            Circle().fill(providerColor(provider)).frame(width: 6, height: 6)
+                            Text(provider.displayName)
+                        }
+                    }
+                }
+                .font(.system(size: 10)).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, minHeight: 16)
+            }
         }
         .onChange(of: bars) { _, _ in hoveredBar = nil }
     }
@@ -134,7 +157,7 @@ struct MenuBarTrendChartView: View {
 
     private func legendContent(nameSize: CGFloat, valueSize: CGFloat) -> some View {
         HStack(spacing: 12) {
-            Text(hoveredBar.map { $0.isFuture ? "合计" : $0.tooltipTitle } ?? "合计")
+            Text(hoveredBar.map { $0.isFuture ? "工具" : $0.tooltipTitle } ?? "工具")
                 .font(.system(size: 11, weight: .semibold))
                 .lineLimit(1)
             let activeSegments = (hoveredBar.flatMap { $0.isFuture ? nil : $0.segments }) ?? legendTotals

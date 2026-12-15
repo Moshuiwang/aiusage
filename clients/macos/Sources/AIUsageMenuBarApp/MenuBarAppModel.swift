@@ -41,6 +41,7 @@ final class MenuBarAppModel: ObservableObject {
     /// 安全等价于其他仅在 init/deinit 单点访问一次的资源清理（NSObjectProtocol 本身不是 Sendable）。
     private nonisolated(unsafe) var timeZoneChangeObserver: NSObjectProtocol?
     private let cacheFreshnessInterval: TimeInterval
+    private let requiresValue: Bool
     private var refreshSequence = 0
     @Published private(set) var hasLoadedUsableSummary: Bool
     /// #259：状态栏图标所在屏幕的可用高度，弹出前由 StatusBarController 写入，用于弹窗限高。
@@ -58,6 +59,7 @@ final class MenuBarAppModel: ObservableObject {
         cachedSummary: MobileSummary? = nil,
         cachedSummaries: [String: CachedMenuSummary] = [:],
         cacheFreshnessInterval: TimeInterval = 300,
+        requiresValue: Bool = false,
         now: @escaping MenuBarNowProvider = { Date() },
         deviceTimeZoneProvider: @escaping MenuBarTimeZoneProvider = { .autoupdatingCurrent },
         loadSummary: @escaping MenuBarSummaryLoader = { config in
@@ -68,6 +70,7 @@ final class MenuBarAppModel: ObservableObject {
         }
     ) {
         self.paths = paths
+        self.requiresValue = requiresValue
         self.config = config
         self.loadSummary = loadSummary
         self.loadRuntimeConfig = loadRuntimeConfig
@@ -226,14 +229,27 @@ final class MenuBarAppModel: ObservableObject {
         }
     }
 
+    var planSettingsRoot: URL { paths.root }
+
+    func fetchPlanValue() async throws -> PlanValueResponse {
+        guard let runtime = loadRuntimeConfig(paths) ?? config,
+              let baseURL = URL(string: runtime.serverURL) else {
+            throw MobileSummaryClientError.invalidURL
+        }
+        let request = requestConfig(runtime, baseURL: baseURL, selection: selection, timezone: deviceTimezone)
+        return try await MobileSummaryClient(config: request).loadPlanValue()
+    }
+
     private func requestConfig(
         _ runtimeConfig: MenuBarRuntimeConfig, baseURL: URL, selection: MenuPeriodSelection, timezone: String
     ) -> MobileSummaryClientConfig {
-        MobileSummaryClientConfig(
+        var request = MobileSummaryClientConfig(
             baseURL: baseURL, bearerToken: runtimeConfig.token,
             period: selection.periodID, offset: selection.offset,
             usesClientStatistics: true, timezone: selection.isCurrentToday ? timezone : nil
         )
+        request.includeAPIValue = requiresValue
+        return request
     }
 
     private func loadRelativeCache(for selection: MenuPeriodSelection) -> CachedMenuSummary? {
@@ -368,11 +384,11 @@ final class MenuBarAppModel: ObservableObject {
     /// force refresh，如果面板停在 week/month（offset 0）不动，每轮定时器仍会绕过 #190 加的
     /// 预取节流重新扫描——syncNow 的 refresh(force:true) 和 prefetchCommonPeriods 用的是同一个
     /// cachedSummaries["week"/"month"] 缓存位，但 syncNow 完全不查询它就强制发请求。
-    /// timerTick 把「当前选中的非 today 期」也纳入同一套 prefetchMinimumInterval 节流：
+    /// 定时器与面板共用历史缓存，避免后台重复下载。
     /// - 选中期恰好是 week/month 且 offset 为 0（即 prefetchCommonPeriods 本来就会覆盖的那份
     ///   缓存）：不重复处理，交给下面的 prefetchCommonPeriods 统一节流，避免同一 tick 内对
     ///   同一 cacheKey 发两次请求。
-    /// - 其余情况（历史 offset、或非 week/month 期间）：按 isPrefetchFresh 同样的新鲜度规则
+    /// - 其余情况（历史 offset、或非 week/month 期间）：按 isFresh 的规则
     ///   判断是否需要 force refresh。
     /// 手动「立即同步」按钮/菜单继续调用 syncNow()，行为不变（无条件强刷）。
     func timerTick() {
@@ -382,8 +398,7 @@ final class MenuBarAppModel: ObservableObject {
             let coveredByPrefetch = selected.offset == 0
                 && (selected.periodID == "week" || selected.periodID == "month")
             if !coveredByPrefetch {
-                let cached = cachedSummaries[selected.cacheKey]
-                if cached == nil || !isPrefetchFresh(cached!, for: selected) {
+                if cachedSummaries[selected.cacheKey].map(isFresh) != true {
                     refresh(force: true)
                 }
             }
@@ -448,6 +463,7 @@ final class MenuBarAppModel: ObservableObject {
     private static let prefetchMinimumInterval: TimeInterval = 3600
 
     private func isPrefetchFresh(_ cached: CachedMenuSummary, for selection: MenuPeriodSelection) -> Bool {
+        if requiresValue && cached.summary.period.apiValue == nil { return false }
         let age = now().timeIntervalSince(cached.fetchedAt)
         return age >= 0 && age < Self.prefetchMinimumInterval
             && Self.isSameCacheDay(cached, now: now()) && cacheUsesExpectedTimezone(cached, for: selection)
@@ -575,8 +591,17 @@ final class MenuBarAppModel: ObservableObject {
     }
 
     private func isFresh(_ cached: CachedMenuSummary) -> Bool {
+        if requiresValue && cached.summary.period.apiValue == nil { return false }
         let age = now().timeIntervalSince(cached.fetchedAt)
-        let interval = selection.offset < 0 ? Self.prefetchMinimumInterval : cacheFreshnessInterval
+        // 仅延长周期结束后下载的完整快照，跨午夜前的临时数字仍需补齐。
+        let interval: TimeInterval
+        if selection.offset == 0 {
+            interval = cacheFreshnessInterval
+        } else if PeriodMenuBuilder.isClosedSnapshot(cached, selection: selection, now: now()) {
+            interval = 24 * 3600
+        } else {
+            interval = Self.prefetchMinimumInterval
+        }
         return age >= 0 && age < interval
             && Self.isUsableCache(cached, key: selection.cacheKey, now: now(), deviceTimezone: deviceTimezone)
             && cacheUsesExpectedTimezone(cached, for: selection)

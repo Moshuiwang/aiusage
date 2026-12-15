@@ -1091,7 +1091,7 @@ final class MenuBarAppModelTests: XCTestCase {
             totalTokens: 701, timezone: utc.identifier, serviceTimezone: "Africa/Kinshasa"
         ))
         await waitUntil { !model.isLoading }
-        XCTAssertEqual(model.state.periodTitleSuffix, "（本机时区）")
+        XCTAssertEqual(model.state.periodTitleSuffix, "")
         let rows = model.periodMenuRows(for: "today")
         XCTAssertEqual(rows[0].totalText, "701")
         XCTAssertEqual(rows[0].subtitle, rows[1].subtitle, "At this instant, both different day windows start on June 25 in their own zone")
@@ -1211,6 +1211,54 @@ final class MenuBarAppModelTests: XCTestCase {
         await waitUntil { !model.isLoading }
         let requests = await loader.totalRequestCount()
         XCTAssertEqual(requests, 1, "跨天只请求新今天，已保存的历史不应重新下载")
+    }
+
+    func testUpgradeShowsTokenCacheWhileLoadingValue() async throws {
+        let loader = ControlledSummaryLoader()
+        let now = try date("2026-06-25T12:00:00+08:00")
+        let old = try summary(periodID: "week", totalTokens: 1234)
+        let model = MenuBarAppModel(paths: try temporaryRuntimePaths(), config: testConfig(),
+            cachedSummaries: ["week": CachedMenuSummary(summary: old, fetchedAt: now)],
+            requiresValue: true, now: { now }, loadSummary: loader.load)
+        model.refresh(periodID: "week")
+        try await loader.waitForRequestCount(1)
+        XCTAssertEqual(model.summary.period.totalTokens, 1234)
+        let request = try await loader.config(for: "week")
+        XCTAssertTrue(request.includeAPIValue)
+        await loader.fail(period: "week")
+        await waitUntil { !model.isLoading }
+    }
+
+    func testClosedHistoryReusesPostPeriodDownloadsUntilNextDay() async throws {
+        for (period, start, end) in [("today", "2026-06-24", "2026-06-24"),
+                                     ("week", "2026-06-15", "2026-06-21"),
+                                     ("month", "2026-05-01", "2026-05-31")] {
+            let paths = try temporaryRuntimePaths()
+            let loader = ControlledSummaryLoader()
+            let fetched = try date("2026-06-25T21:00:00+08:00")
+            var now = fetched.addingTimeInterval(12 * 3600)
+            let item = try summaryWithDate(periodID: period, date: start, startDate: start,
+                                           totalTokens: 900, endDate: end)
+            let offset = period == "today" ? -2 : -1
+            let key = "\(period):\(offset)"
+            let cache = CachedMenuSummary(summary: item, fetchedAt: fetched, dateIndexed: true)
+            let model = MenuBarAppModel(paths: paths, config: testConfig(), cachedSummaries: [key: cache],
+                                        now: { now }, loadSummary: loader.load)
+            model.refresh(periodID: period, offset: offset)
+            XCTAssertEqual(model.summary.period.totalTokens, 900)
+            XCTAssertFalse(model.isLoading, period)
+            if model.isLoading {
+                try await loader.waitForRequestCount(1)
+                await loader.fail(period: key)
+                continue
+            }
+            now = fetched.addingTimeInterval(24 * 3600)
+            model.refresh()
+            try await loader.waitForRequestCount(1)
+            XCTAssertEqual(model.summary.period.totalTokens, 900)
+            await loader.complete(period: key, summary: item)
+            await waitUntil { !model.isLoading }
+        }
     }
 
     func testOldDatedHistoryRemainsVisibleWhileRefreshingAndOnReopen() async throws {
@@ -1599,6 +1647,7 @@ final class MenuBarAppModelTests: XCTestCase {
         date: String,
         startDate: String,
         totalTokens: Int,
+        endDate: String? = nil,
         generatedAt: String = "2026-06-25T12:00:00+08:00",
         timezone: String = "Asia/Shanghai",
         serviceTimezone: String? = nil
@@ -1615,7 +1664,7 @@ final class MenuBarAppModelTests: XCTestCase {
             "id": "\(periodID)",
             "date": "\(date)",
             "start_date": "\(startDate)",
-            "end_date": "\(startDate)",
+            "end_date": "\(endDate ?? startDate)",
             "total_tokens": \(totalTokens),
             "input_tokens": \(totalTokens),
             "output_tokens": 0,

@@ -19,6 +19,7 @@ public struct MenuBarState: Equatable, Sendable {
     /// #176：按 Agent 汇总所有（非未来）柱的分段 tokens，顺序 claude → codex → antigravity → unknown，0 的省略。
     public let trendLegendTotals: [MenuTrendSegment]
     public let trendRefCeilingText: String
+    public let trendMidpointText: String
     public let trendCeilingFraction: Double
     public let limitRows: [MenuDisplayRow]
     public let breakdownSections: [MenuDisplaySection]
@@ -340,9 +341,9 @@ public enum MenuBarViewModel {
         let hasClientStatistics = summary.serviceTimezone != nil
         let isLocalToday = hasClientStatistics && selectedPeriodID == "today" && selectedOffset == 0
         let isBeijingPeriod = hasClientStatistics && (selectedPeriodID == "week" || selectedPeriodID == "month")
-        let periodTitleSuffix = isLocalToday ? "（本机时区）"
+        let periodTitleSuffix = isLocalToday ? ""
             : isBeijingPeriod ? "（北京时间）" : (tzDiffers ? timezoneAnnotation(summaryTimeZone) : "")
-        let hourAxisPrefix = isLocalToday ? "本机 " : (tzDiffers ? timezoneAxisPrefix(summaryTimeZone) : nil)
+        let hourAxisPrefix = !isLocalToday && tzDiffers ? timezoneAxisPrefix(summaryTimeZone) : nil
         let okCount = summary.sources.filter { $0.status == "ok" }.count
         let problemCount = summary.sources.filter { $0.status != "ok" && $0.status != "disabled" }.count
         let displaySlots = fixedProviderSlots(summary.providerSlots)
@@ -403,6 +404,7 @@ public enum MenuBarViewModel {
             trendBars: bars,
             trendLegendTotals: aggregatedSegments(nonFuturePoints),
             trendRefCeilingText: maxTokens > 0 ? ceilingText(ceiling) + ceilingUnit : "",
+            trendMidpointText: maxTokens > 0 ? ceilingText(ceiling / 2) : "",
             trendCeilingFraction: maxTokens > 0 ? Double(maxTokens) / Double(ceiling) : 1.0,
             limitRows: sortedLimits(limitWindows).map {
                 limitRow($0, generatedAt: summary.generatedAt, timezone: summary.timezone, deviceTimeZone: deviceTimeZone)
@@ -1287,10 +1289,7 @@ public enum MenuBarViewModel {
     }
 
     private static func ceilingText(_ ceiling: Int) -> String {
-        if ceiling >= 1_000_000_000 { return "\(ceiling / 1_000_000_000)B" }
-        if ceiling >= 1_000_000 { return "\(ceiling / 1_000_000)M" }
-        if ceiling >= 1_000 { return "\(ceiling / 1_000)K" }
-        return "\(ceiling)"
+        TokenFormat.compact(ceiling).replacingOccurrences(of: ".0", with: "")
     }
 
     private static func limitRow(

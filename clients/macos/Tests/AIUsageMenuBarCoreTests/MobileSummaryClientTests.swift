@@ -3,6 +3,18 @@ import XCTest
 @testable import AIUsageMenuBarCore
 
 final class MobileSummaryClientTests: XCTestCase {
+    func testPlanValueUsesSameCredentialsWithoutSummaryFilters() async throws {
+        let transport = RecordingTransport(data: Data(#"{"accounts":[]}"#.utf8), statusCode: 200)
+        let client = MobileSummaryClient(config: MobileSummaryClientConfig(
+            baseURL: try XCTUnwrap(URL(string: "https://example.org")),
+            bearerToken: "test-token", period: "week", offset: 1
+        ), transport: transport)
+        _ = try await client.loadPlanValue()
+        let request = try XCTUnwrap(transport.requests.first)
+        XCTAssertEqual(request.url?.absoluteString, "https://example.org/api/plan-value")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer test-token")
+    }
+
     func testClientRequestsSelectedPeriodWithBearerToken() async throws {
         let data = try fixtureData()
         let transport = RecordingTransport(data: data, statusCode: 200)

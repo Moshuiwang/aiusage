@@ -9,6 +9,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MIGRATIONS_DIR = REPO_ROOT / "cloudflare" / "migrations"
 MIGRATION_SQL = MIGRATIONS_DIR / "0001_initial_schema.sql"
+LIMIT_HISTORY_ACCOUNT_MIGRATION_SQL = MIGRATIONS_DIR / "0017_limit_history_account.sql"
 LIMIT_STABLE_KEY_MIGRATION_SQL = MIGRATIONS_DIR / "0003_limit_window_stable_key.sql"
 COLLECTOR_VERSION_MIGRATION_SQL = (
     MIGRATIONS_DIR / "0007_source_report_states_collector_version.sql"
@@ -158,6 +159,8 @@ FRESH_INSTALL_TABLE_COLUMNS = {
         ('status', 'TEXT', 1, None, 0),
         ('observed_at', 'TEXT', 1, None, 4),
         ('recorded_at', 'TEXT', 1, None, 0),
+        ('account_fingerprint', 'TEXT', 0, None, 0),
+        ('plan', 'TEXT', 0, None, 0),
     ],
     "limit_windows": [
         ('source_id', 'TEXT', 1, None, 1),
@@ -591,7 +594,7 @@ class TestD1SchemaMigration(unittest.TestCase):
     maxDiff = None
 
     def test_fresh_install_schema_matches_declared_snapshot(self) -> None:
-        """0001 落成的表、列与显式索引必须逐项等于声明的快照（#74 自立 schema 守卫）。
+        """0001 加 0017 的表、列与显式索引必须逐项等于声明的快照。
 
         接替已删除的 `storage_sqlite._ensure_schema` 镜像比对：比对基准从「另一份
         实现」换成「本文件里的显式字面量」，列名、类型、NOT NULL、默认值、主键
@@ -602,6 +605,7 @@ class TestD1SchemaMigration(unittest.TestCase):
 
         with sqlite3.connect(":memory:") as conn:
             conn.executescript(MIGRATION_SQL.read_text(encoding="utf-8"))
+            conn.executescript(LIMIT_HISTORY_ACCOUNT_MIGRATION_SQL.read_text(encoding="utf-8"))
             actual_tables = _user_tables(conn)
             actual_columns = {table: _table_columns(conn, table) for table in actual_tables}
             actual_indexes = {table: _created_indexes(conn, table) for table in actual_tables}
@@ -624,7 +628,7 @@ class TestD1SchemaMigration(unittest.TestCase):
         )
 
     def test_full_migration_chain_matches_fresh_schema(self) -> None:
-        """A brand-new D1 gets 0001 alone in this repo's fresh-install path, while a
+        """A brand-new D1 gets the 0001 snapshot and 0017, while a
         deployed D1 walks 0001 -> ... -> latest. Both must land on identical column
         layouts *and* identical indexes, otherwise an added column or index silently
         exists in one shape only.
@@ -640,6 +644,7 @@ class TestD1SchemaMigration(unittest.TestCase):
 
         with sqlite3.connect(":memory:") as fresh_conn:
             fresh_conn.executescript(MIGRATION_SQL.read_text(encoding="utf-8"))
+            fresh_conn.executescript(LIMIT_HISTORY_ACCOUNT_MIGRATION_SQL.read_text(encoding="utf-8"))
             fresh_tables = _user_tables(fresh_conn)
             fresh_columns = {table: _table_columns(fresh_conn, table) for table in fresh_tables}
             fresh_indexes = {table: _created_indexes(fresh_conn, table) for table in fresh_tables}
@@ -656,12 +661,23 @@ class TestD1SchemaMigration(unittest.TestCase):
         self.assertEqual(
             chain_indexes,
             fresh_indexes,
-            "index sets diverge between the fresh-install path (0001 alone) and the "
+            "index sets diverge between the fresh-install path (0001 plus 0017) and the "
             "migration chain; a later migration's CREATE INDEX was never backfilled "
             "into 0001 (or was backfilled onto different columns)",
         )
         for table, expected_columns in D1_ONLY_TABLE_COLUMNS.items():
             self.assertEqual(chain_columns[table], expected_columns)
+
+    def test_limit_history_account_upgrade_preserves_old_rows_without_guessing(self) -> None:
+        with sqlite3.connect(":memory:") as conn:
+            conn.executescript(MIGRATION_SQL.read_text(encoding="utf-8"))
+            conn.execute("""INSERT INTO limit_window_history VALUES
+                ('s', 'claude', 'week', 10, 90, 'reset', 10080,
+                 'official', 'observed', 'ok', 'observed', 'recorded')""")
+            conn.executescript(LIMIT_HISTORY_ACCOUNT_MIGRATION_SQL.read_text(encoding="utf-8"))
+            row = conn.execute("SELECT * FROM limit_window_history").fetchone()
+        self.assertEqual(row, ('s', 'claude', 'week', 10, 90, 'reset', 10080,
+                               'official', 'observed', 'ok', 'observed', 'recorded', None, None))
 
     def test_rejected_ingest_migration_matches_fresh_schema_on_its_real_upgrade_path(self) -> None:
         """0009 must create the same table as cumulative 0001 when the table is absent.

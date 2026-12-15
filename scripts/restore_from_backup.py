@@ -26,6 +26,7 @@ CANONICAL_TABLES = (
     "d1_migrations",
     "usage_rollup_dirty_days",
 )
+EXTENDED_TABLES = ("account_observations", "account_profiles", "limit_window_history")
 IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -47,13 +48,38 @@ def sql_literal(value: Any) -> str:
 
 def load_documents(input_dir: Path) -> dict[str, dict[str, Any]]:
     documents: dict[str, dict[str, Any]] = {}
-    for table in CANONICAL_TABLES:
+    extended = any((input_dir / f"{table}.json").exists() for table in EXTENDED_TABLES) or (input_dir / "pricing_snapshot.json").exists()
+    tables = CANONICAL_TABLES + EXTENDED_TABLES if extended else CANONICAL_TABLES
+    for table in tables:
         path = input_dir / f"{table}.json"
         if not path.is_file():
             raise ValueError(f"missing backup file: {path.name}")
         document = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(document, dict):
             raise ValueError(f"{path.name} must contain a JSON object")
+        if table == "limit_window_history" and document.get("schema_version") == 2:
+            if not isinstance(document.get("snapshot_id"), str) or not re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", document["snapshot_id"]):
+                raise ValueError("invalid history snapshot id")
+            parts = document.get("parts")
+            if not isinstance(parts, list):
+                raise ValueError("invalid history parts")
+            rows = []
+            for index, part in enumerate(parts):
+                expected = f"limit_window_history/{document.get('snapshot_id')}/{index:06d}.json"
+                if part != expected:
+                    raise ValueError("invalid history part path or order")
+                part_path = input_dir / part
+                if not part_path.is_file():
+                    raise ValueError(f"missing backup file: {part}")
+                page = json.loads(part_path.read_text(encoding="utf-8"))
+                if (not isinstance(page, dict) or page.get("schema_version") != 1
+                        or page.get("table") != table or page.get("snapshot_id") != document.get("snapshot_id")
+                        or page.get("exported_at") != document.get("exported_at")
+                        or not isinstance(page.get("rows"), list) or page.get("row_count") != len(page["rows"])):
+                    raise ValueError(f"invalid history part: {part}")
+                rows.extend(page["rows"])
+            document["rows"] = rows
+            document["schema_version"] = 1
         rows = document.get("rows")
         if document.get("schema_version") != 1 or document.get("table") != table:
             raise ValueError(f"{path.name} has an invalid schema_version or table name")
@@ -62,6 +88,15 @@ def load_documents(input_dir: Path) -> dict[str, dict[str, Any]]:
         if any(not isinstance(row, dict) for row in rows):
             raise ValueError(f"{path.name} rows must all be JSON objects")
         documents[table] = document
+    if extended:
+        pricing_path = input_dir / "pricing_snapshot.json"
+        if not pricing_path.is_file():
+            raise ValueError("missing backup file: pricing_snapshot.json")
+        pricing = json.loads(pricing_path.read_text(encoding="utf-8"))
+        if (not isinstance(pricing, dict) or pricing.get("schema_version") != 1
+                or "pricing" not in pricing or pricing.get("snapshot_id") != documents["limit_window_history"].get("snapshot_id")
+                or pricing.get("exported_at") != documents["limit_window_history"].get("exported_at")):
+            raise ValueError("invalid pricing snapshot")
     exported_times = [document.get("exported_at") for document in documents.values()]
     snapshot_ids = [document.get("snapshot_id") for document in documents.values()]
     if (not all(isinstance(value, str) and value for value in exported_times)
@@ -77,9 +112,10 @@ def build_restore_sql(documents: dict[str, dict[str, Any]]) -> str:
     # BEGIN/COMMIT statements. Keep this file directly importable by Wrangler.
     # Hourly projections are not backed up; never retain a target's older view.
     lines: list[str] = ["DELETE FROM usage_hourly_rollups;"]
-    for table in reversed(CANONICAL_TABLES):
+    tables = CANONICAL_TABLES + EXTENDED_TABLES if all(table in documents for table in EXTENDED_TABLES) else CANONICAL_TABLES
+    for table in reversed(tables):
         lines.append(f"DELETE FROM {table};")
-    for table in CANONICAL_TABLES:
+    for table in tables:
         if table == "usage_rollup_dirty_days":
             # Loading facts activates recovery triggers. Restore the exact
             # saved pending-work set only after all canonical rows are loaded.

@@ -4,6 +4,7 @@ export type Period = "today" | "week" | "month" | "all";
 export type UsageIncompleteReason = "legacy_daily_only" | "hourly_boundary_approximate";
 
 export interface SummaryRequest {
+  apiValue?: boolean;
   date: string;
   period: string;
   timezone: string;
@@ -29,6 +30,8 @@ type DailyRow = {
 };
 
 type ModelRow = {
+  provider?: string;
+  priceDay?: string;
   source_id: string;
   date: string;
   agent: string;

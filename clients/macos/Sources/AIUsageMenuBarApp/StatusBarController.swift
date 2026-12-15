@@ -70,7 +70,7 @@ final class StatusBarController: NSObject {
         self.quitApplication = quitApplication
         let config = MenuBarRuntimeConfigLoader.load(paths: paths)
         let cachedSummaries = SummaryCache.loadSummaries(paths: paths)
-        self.model = MenuBarAppModel(paths: paths, config: config, cachedSummaries: cachedSummaries)
+        self.model = MenuBarAppModel(paths: paths, config: config, cachedSummaries: cachedSummaries, requiresValue: true)
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         super.init()
         setupStatusItem()
@@ -160,8 +160,10 @@ final class StatusBarController: NSObject {
             return
         }
         button.imagePosition = .noImage
-        button.title = model.todaySummary == nil ? "—" : MenuBarStatusItemPresentation.title(for: model.statusState)
-        button.toolTip = model.todaySummary == nil ? "AI Usage · 今日用量待加载" : MenuBarStatusItemPresentation.tooltip(for: model.statusState)
+        let value = model.todaySummary?.period.apiValue?.total
+        button.title = model.todaySummary == nil ? "—" : StatusDisplay.load(root: paths.root).title(
+            tokens: model.statusState.statusTitle, value: value)
+        button.toolTip = model.todaySummary == nil ? "AI Usage · 今日用量待加载" : MenuBarStatusItemPresentation.tooltip(for: model.statusState) + (value.map { " · " + $0.dollars + "\n" + $0.helpText } ?? "")
     }
 
     private func startRefreshTimer() {
@@ -207,6 +209,18 @@ final class StatusBarController: NSObject {
             loginItemAction: #selector(toggleLoginItemFromMoreMenu),
             quitAction: #selector(quitFromMoreMenuAction)
         )
+        let display = NSMenuItem(title: "菜单栏显示", action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        let current = StatusDisplay.load(root: paths.root)
+        for mode in StatusDisplay.allCases {
+            let option = NSMenuItem(title: mode.label, action: #selector(changeStatusDisplay(_:)), keyEquivalent: "")
+            option.target = self
+            option.representedObject = mode.rawValue
+            option.state = mode == current ? .on : .off
+            submenu.addItem(option)
+        }
+        display.submenu = submenu
+        menu.addItem(display)
         let updateItem = NSMenuItem(title: "检查 App 更新…", action: #selector(checkUpdates), keyEquivalent: "")
         updateItem.target = self
         menu.addItem(updateItem)
@@ -232,6 +246,19 @@ final class StatusBarController: NSObject {
         // 从「⋯」按钮所在位置弹出：popUp(in: nil) 把 at 当成屏幕坐标，用当前鼠标位置
         // （用户刚点了按钮）近似按钮位置——真实弹出坐标/视觉效果需回 Mac 侧截图确认。
         menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+
+    @objc private func changeStatusDisplay(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let mode = StatusDisplay(rawValue: raw) else { return }
+        do {
+            try mode.save(root: paths.root)
+            updateStatusItemPresentation()
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "无法保存菜单栏显示设置"
+            alert.informativeText = "请检查 display.json 的格式和写入权限。"
+            alert.runModal()
+        }
     }
 
     private func currentVersionText() -> String {
@@ -296,6 +323,7 @@ final class StatusBarController: NSObject {
         if popover.isShown {
             popover.performClose(sender)
         } else {
+            updateStatusItemPresentation()
             model.refresh()
             // #259：按状态栏图标所在屏幕限高，而不是当前焦点屏幕（NSScreen.main）。
             model.popoverScreenHeight = button.window?.screen?.visibleFrame.height

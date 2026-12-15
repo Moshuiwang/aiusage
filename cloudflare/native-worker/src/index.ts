@@ -1,6 +1,7 @@
 import { buildMobile, buildSummary } from "./read-model";
 import { runQuotaCalibration } from "./quota-calibration-cron";
 import { hasPendingRollups, HOURLY_ROLLUP_RETENTION_DAYS } from "./read-model/db";
+import { buildPlanValue } from "./read-model/plan-value";
 import { configureReportingTimezone, currentReportingTimezone, formatDate, isValidClientTimezone } from "./read-model/shared";
 import { backupCanonicalTables, MONTHLY_BACKUP_CRON } from "./backup";
 import { syncDailyRollupsToSupabase } from "./supabase-sync";
@@ -82,6 +83,32 @@ export default {
       }
       return json(await buildHealthResponse(env));
     }
+    if (url.pathname === "/api/plan-value") {
+      if (!(await canRead(request, env))) {
+        return json({ status: "error", error_type: "auth_required", message: "Authentication required" }, await deviceIdentity(request, env) ? 403 : 401);
+      }
+      if (request.method !== "GET") {
+        return json({ status: "error", error_type: "method_not_allowed", message: "Method not allowed" }, 405);
+      }
+      const cacheKey = env.AIUSAGE_DISABLE_SUMMARY_CACHE === "true" ? null : await summaryCacheKey(request, env);
+      if (cacheKey) {
+        try {
+          const cached = await caches.default.match(cacheKey);
+          if (cached) return cacheResponse(cached, "HIT");
+        } catch (_exc) {
+          // Cache availability must not affect history reads.
+        }
+      }
+      const response = json(await buildPlanValue(env.AIUSAGE_DB, referenceTime(env)), 200, summaryResponseHeaders("MISS"));
+      if (cacheKey) {
+        try {
+          await caches.default.put(cacheKey, cacheableSummaryResponse(response.clone()));
+        } catch (_exc) {
+          // Cache availability must not affect history reads.
+        }
+      }
+      return response;
+    }
     if (url.pathname === "/api/summary" || url.pathname === "/api/mobile/summary") {
       if (!(await canRead(request, env))) {
         return json({ status: "error", error_type: "auth_required", message: "Authentication required" }, await deviceIdentity(request, env) ? 403 : 401);
@@ -127,6 +154,7 @@ export default {
         }
       }
       const requestParams = {
+        apiValue: url.pathname === "/api/mobile/summary" && url.searchParams.get("value") === "usd",
         date,
         period,
         offset,
