@@ -22,6 +22,8 @@ const canonicalTables = [
   "ai_accounts",
   "source_identities",
   "limit_windows",
+  "account_observations",
+  "account_profiles",
   "usage_daily_rollups",
   "d1_migrations",
   "usage_rollup_dirty_days",
@@ -57,6 +59,7 @@ beforeEach(async () => {
   db = await mf.getD1Database("AIUSAGE_DB");
   bucket = await mf.getR2Bucket("AIUSAGE_BACKUPS");
   await applySqlText(db, await readFile(schemaPath, "utf8"));
+  await applySqlText(db, await readFile(path.join(repoRoot, "cloudflare/migrations/0017_limit_history_account.sql"), "utf8"));
   await db.prepare(`
     CREATE TABLE d1_migrations (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -92,6 +95,9 @@ describe.sequential("monthly D1 backup and local restore rehearsal", () => {
       const object = await bucket.get(`backup/${backupMonth}/${table}.json`);
       expect(object).not.toBeNull();
       await writeFile(path.join(inputDir, `${table}.json`), await object!.text());
+    }
+    for (const name of ["limit_window_history.json", "pricing_snapshot.json"]) {
+      await writeFile(path.join(inputDir, name), await (await bucket.get(`backup/${backupMonth}/${name}`))!.text());
     }
     const fact = JSON.parse(await readFile(path.join(inputDir, "usage_hourly_facts.json"), "utf8"));
     const model = JSON.parse(await readFile(path.join(inputDir, "usage_hourly_models.json"), "utf8"));
@@ -138,7 +144,7 @@ describe.sequential("monthly D1 backup and local restore rehearsal", () => {
     expect(models.rows[0].total_tokens).toBe(1);
   });
   it("exports every canonical table with source row counts and keeps the daily cron separate", async () => {
-    expect(canonicalTables).toHaveLength(12);
+    expect(canonicalTables).toHaveLength(14);
     const config = await readFile(path.join(repoRoot, "cloudflare/native-worker/wrangler.toml"), "utf8");
     expect(config).toContain(`crons = ["17 19 * * *", "${monthlyCron}"]`);
     expect(config).toContain('binding = "AIUSAGE_BACKUPS"');
@@ -149,7 +155,7 @@ describe.sequential("monthly D1 backup and local restore rehearsal", () => {
 
     const listed = await bucket.list({ prefix: `backup/${backupMonth}/` });
     const keys = listed.objects.map((object) => object.key).sort();
-    expect(keys).toEqual(canonicalTables.map((table) => `backup/${backupMonth}/${table}.json`).sort());
+    expect(keys).toEqual([...canonicalTables.map((table) => `backup/${backupMonth}/${table}.json`), `backup/${backupMonth}/limit_window_history.json`, `backup/${backupMonth}/pricing_snapshot.json`].sort());
 
     for (const table of canonicalTables) {
       const object = await bucket.get(`backup/${backupMonth}/${table}.json`);
@@ -166,6 +172,50 @@ describe.sequential("monthly D1 backup and local restore rehearsal", () => {
     expect(await bucket.get("sentinel/daily-cron-must-not-touch-r2")).not.toBeNull();
     const afterDaily = await bucket.list({ prefix: "backup/2026-08/" });
     expect(afterDaily.objects.map((object) => object.key).sort()).toEqual(keys);
+  });
+
+  it("accepts legacy backups without the new history files", async () => {
+    await seedCanonicalTables();
+    await backupCanonicalTables({ AIUSAGE_DB: db, AIUSAGE_BACKUPS: bucket }, new Date("2026-08-01T18:23:00Z"));
+    const input = await mkdtemp(path.join(tmpdir(), "aiusage-legacy-"));
+    for (const table of canonicalTables.filter(table => table !== "account_profiles" && table !== "account_observations")) {
+      await writeFile(path.join(input, `${table}.json`), await (await bucket.get(`backup/${backupMonth}/${table}.json`))!.text());
+    }
+    await execFileAsync("python3", [path.join(repoRoot, "scripts/restore_from_backup.py"), "--input-dir", input,
+      "--output", path.join(input, "restore.sql"), "--database", "AIUSAGE_DB", "--config", "x", "--local"]);
+    const sql = await readFile(path.join(input, "restore.sql"), "utf8");
+    expect(sql).not.toContain("DELETE FROM limit_window_history");
+    expect(sql).not.toContain("DELETE FROM account_profiles");
+  });
+
+  it("backs up history in bounded pages and rejects missing pages", async () => {
+    await seedCanonicalTables();
+    await db.prepare(`WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<10001)
+      INSERT INTO limit_window_history (source_id,provider,window,used_percent,remaining_percent,reset_at,
+        window_duration_minutes,source_type,confidence,status,observed_at,recorded_at)
+      SELECT 's','p','w',1,99,'r',60,'test','high','ok',printf('%06d',x),'r' FROM n`).run();
+    await backupCanonicalTables({ AIUSAGE_DB: db, AIUSAGE_BACKUPS: bucket }, new Date("2026-08-01T18:23:00Z"));
+    const manifest = await (await bucket.get(`backup/${backupMonth}/limit_window_history.json`))!.json<any>();
+    expect(manifest.row_count).toBe(10001);
+    expect(manifest.parts).toHaveLength(3);
+    const input = await mkdtemp(path.join(tmpdir(), "aiusage-pages-"));
+    for (const table of [...canonicalTables, "limit_window_history", "pricing_snapshot"]) {
+      await writeFile(path.join(input, `${table}.json`), await (await bucket.get(`backup/${backupMonth}/${table}.json`))!.text());
+    }
+    for (const part of manifest.parts.slice(0, 2)) {
+      await mkdir(path.dirname(path.join(input, part)), { recursive: true });
+      await writeFile(path.join(input, part), await (await bucket.get(`backup/${backupMonth}/${part}`))!.text());
+    }
+    const args = [path.join(repoRoot, "scripts/restore_from_backup.py"), "--input-dir", input,
+      "--output", path.join(input, "restore.sql"), "--database", "AIUSAGE_DB", "--config", "x", "--local"];
+    await expect(execFileAsync("python3", args)).rejects.toThrow("missing backup file");
+    const last = manifest.parts[2];
+    await writeFile(path.join(input, last), await (await bucket.get(`backup/${backupMonth}/${last}`))!.text());
+    await execFileAsync("python3", args);
+    const sql = await readFile(path.join(input, "restore.sql"), "utf8");
+    await db.exec("DELETE FROM limit_window_history;");
+    await db.exec(sql);
+    expect(await db.prepare("SELECT count(*) AS n FROM limit_window_history").first("n")).toBe(10001);
   });
 
   it("deletes the oldest month when the thirteenth backup appears", async () => {
@@ -204,6 +254,9 @@ describe.sequential("monthly D1 backup and local restore rehearsal", () => {
       await writeFile(path.join(inputDir, `${table}.json`), await object!.text(), "utf8");
     }
 
+    for (const name of ["limit_window_history.json", "pricing_snapshot.json"]) {
+      await writeFile(path.join(inputDir, name), await (await bucket.get(`backup/${backupMonth}/${name}`))!.text());
+    }
     const restoreArgs = [
       path.join(repoRoot, "scripts/restore_from_backup.py"),
       "--input-dir", inputDir,

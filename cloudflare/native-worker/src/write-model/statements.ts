@@ -405,12 +405,12 @@ function limitWindowStatements(db: D1Database, window: LimitWindow, seenAt: stri
   statements.push(db.prepare(`
     INSERT INTO limit_window_history (
       source_id, provider, window, used_percent, remaining_percent, reset_at,
-      window_duration_minutes, source_type, confidence, status, observed_at, recorded_at
-    ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
+      window_duration_minutes, source_type, confidence, status, observed_at, recorded_at, account_fingerprint, plan
+    ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14
     WHERE NOT EXISTS (
       SELECT 1 FROM (
         SELECT used_percent, remaining_percent, reset_at, window_duration_minutes, source_type,
-               confidence, status, observed_at
+               confidence, status, observed_at, account_fingerprint, plan
         FROM limit_window_history
         WHERE source_id = ?1 AND provider = ?2 AND window = ?3
         ORDER BY observed_at DESC LIMIT 1
@@ -418,14 +418,14 @@ function limitWindowStatements(db: D1Database, window: LimitWindow, seenAt: stri
       -- 非 ok 的占位记录 reset_at 填的是当次观测时刻，没有意义，不参与比较（否则失败每次都被当成变化）。
       WHERE last.used_percent IS ?4 AND last.remaining_percent IS ?5 AND (last.reset_at IS ?6 OR ?10 <> 'ok')
         AND last.window_duration_minutes IS ?7 AND last.source_type IS ?8 AND last.confidence IS ?9
-        AND last.status IS ?10
+        AND last.status IS ?10 AND last.account_fingerprint IS ?13 AND last.plan IS ?14
         AND julianday(?11) - julianday(last.observed_at) < ${LIMIT_HISTORY_KEEPALIVE_DAYS}
     )
     ON CONFLICT(source_id, provider, window, observed_at) DO NOTHING
   `).bind(
     window.source_id, window.provider, window.window, window.used_percent, window.remaining_percent,
     window.reset_at, window.window_duration_minutes, window.source_type, window.confidence,
-    window.status, window.observed_at, seenAt,
+    window.status, window.observed_at, seenAt, window.account?.fingerprint ?? null, window.account?.plan ?? null,
   ));
   return statements;
 }

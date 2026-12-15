@@ -1,3 +1,4 @@
+import { apiValue } from "./api-value";
 import { machineDisplayName } from "./machine-names";
 /** #126：/api/summary 编排（原 buildSummary 所在）。 */
 import { buildMobileSummary } from "../mobile-summary";
@@ -58,7 +59,7 @@ async function loadSummaryInputs(db: D1Database, request: SummaryRequest) {
   );
   const aiAccounts = await fetchAiAccounts(db);
   const accountDirectory = await fetchAccountDirectory(db);
-  const quotaCalibrationByKey = indexQuotaCalibration(await fetchQuotaCalibration(db));
+  const quotaCalibrationByKey = indexQuotaCalibration(request.apiValue ? [] : await fetchQuotaCalibration(db));
   return {
     refTime, periodId, startDate, endDate, hourAxisValues, identities,
     statusRows, accuracyRows, limits, allLimits, accountHourlyRows, costsByItem, aiAccounts, quotaCalibrationByKey,
@@ -89,7 +90,7 @@ async function deriveUsageRows(db: D1Database, request: SummaryRequest, inputs: 
     total_cost: costsByItem.get(itemKey(row.source_id, row.date, row.agent)) ?? null,
   }));
   const modelRows = await fetchHourlyModelRows(
-    db, startDate, endDate, request.timezone, request.machine, request.account, identities,
+    db, startDate, endDate, request.timezone, request.machine, request.account, identities, request.apiValue,
   );
   const allowed = new Set(rows.map((row) => itemKey(row.source_id, row.date, row.agent)));
   const allowedModelRows = modelRows.filter((row) => {
@@ -118,18 +119,18 @@ async function deriveUsageRows(db: D1Database, request: SummaryRequest, inputs: 
     };
     // #183-b：quota_estimate 缺省而不是给 null——grade=none/系数过期/模型族未知/该族
     // 在 quota_calibration 里没有行，任何一种情况都不下发这个字段。
-    const quotaEstimate = quotaEstimateForModel(
+    const quotaEstimate = request.apiValue ? undefined : quotaEstimateForModel(
       str(row.agent), str(row.model_name), tokens, periodId, startDate, endDate, refTime, quotaCalibrationByKey, request.timezone,
     );
     if (quotaEstimate) breakdown.quota_estimate = quotaEstimate;
-    else breakdown.quota_estimate_unavailable = quotaEstimateUnavailableForModel(
+    else if (!request.apiValue) breakdown.quota_estimate_unavailable = quotaEstimateUnavailableForModel(
       str(row.agent), str(row.model_name), periodId, refTime, quotaCalibrationByKey,
     );
     const list = modelsByItem.get(key) ?? [];
     list.push(breakdown);
     modelsByItem.set(key, list);
   }
-  return { filteredAccountHourlyRows, canonicalProviderTokens, rows, hourlyRows, accountHourly, modelsByItem };
+  return { filteredAccountHourlyRows, canonicalProviderTokens, rows, hourlyRows, accountHourly, modelsByItem, allowedModelRows };
 }
 
 type DerivedRows = Awaited<ReturnType<typeof deriveUsageRows>>;
@@ -412,16 +413,25 @@ function assembleSnapshot(
   return snapshot;
 }
 
-export async function buildSummary(db: D1Database, request: SummaryRequest): Promise<SummarySnapshot> {
+async function prepareSummary(db: D1Database, request: SummaryRequest) {
   const inputs = await loadSummaryInputs(db, request);
   const derived = await deriveUsageRows(db, request, inputs);
   const aggregates = aggregateUsage(request, inputs, derived);
   const trendSection = buildTrendSection(inputs, derived, aggregates, request.timezone);
-  return assembleSnapshot(request, inputs, derived, aggregates, trendSection);
+  const snapshot = assembleSnapshot(request, inputs, derived, aggregates, trendSection);
+  const value = request.apiValue ? apiValue(aggregates.items, derived.canonicalProviderTokens, derived.allowedModelRows) : undefined;
+  return { snapshot, value };
+}
+
+export async function buildSummary(db: D1Database, request: SummaryRequest): Promise<SummarySnapshot> {
+  return (await prepareSummary(db, request)).snapshot;
 }
 
 export async function buildMobile(db: D1Database, request: SummaryRequest): Promise<MobileSummary> {
-  return buildMobileSummary(await buildSummary(db, request));
+  const { snapshot, value } = await prepareSummary(db, request);
+  const mobile = buildMobileSummary(snapshot);
+  if (value) mobile.period.api_value = value;
+  return mobile;
 }
 
 function summaryMetadata(

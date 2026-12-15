@@ -42,6 +42,7 @@ describe.sequential('Python device CLI over verified local HTTPS to the real Wor
     db = await mf.getD1Database('AIUSAGE_DB');
     await applySqlText(db, await readFile(schemaPath, 'utf8'));
     await applySqlText(db, await readFile(path.join(repoRoot, 'cloudflare/migrations/0015_device_enrollment.sql'), 'utf8'));
+    await applySqlText(db, await readFile(path.join(repoRoot, 'cloudflare/migrations/0017_limit_history_account.sql'), 'utf8'));
   }, 30000);
 
   afterAll(async () => {

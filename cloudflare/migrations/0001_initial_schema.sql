@@ -418,6 +418,7 @@ BEGIN
 END;
 
 -- Backfilled from 0012: preserve historical limit window snapshots for quota analytics.
+-- 账户证据列由 0017 追加；新库初始化也须运行 0017（或全部迁移）。
 CREATE TABLE IF NOT EXISTS limit_window_history (
   source_id TEXT NOT NULL,
   provider TEXT NOT NULL,

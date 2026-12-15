@@ -70,6 +70,61 @@ final class MenuBarViewModelTests: XCTestCase {
         XCTAssertEqual(state.headerUpdatedText, "19:40 更新")
     }
 
+    func testTodayHourlyTrendLabelsStayCompactAndShowReferenceLineValues() throws {
+        let summary = try loadFixture()
+        let points = (0..<24).map { hour in
+            MobileTrendPoint(
+                bucket: String(format: "2026-06-02T%02d:00:00+01:00", hour),
+                label: String(hour), tokens: hour == 0 ? 80_000_000 : 0,
+                inputTokens: 0, outputTokens: 0, cacheTokens: 0, cacheRatio: 0
+            )
+        }
+        let source = MobileSummary(
+            schemaVersion: summary.schemaVersion, client: summary.client,
+            generatedAt: summary.generatedAt, timezone: "Africa/Kinshasa",
+            period: summary.period,
+            trend: MobileTrend(period: "today", granularity: "hour", startDate: "2026-06-02", endDate: "2026-06-02", points: points),
+            sources: summary.sources, breakdown: summary.breakdown, limits: summary.limits,
+            serviceTimezone: "Africa/Kinshasa"
+        )
+        let state = MenuBarViewModel.build(
+            from: source, selectedPeriodID: "today", now: try date("2026-06-03T01:00:00+01:00"),
+            deviceTimeZone: shanghaiTZForTests
+        )
+
+        XCTAssertEqual(state.periodTitleSuffix, "")
+        XCTAssertEqual(state.trendBars.indices.filter { !state.trendBars[$0].label.isEmpty }, [0, 12, 23])
+        XCTAssertEqual(state.trendBars.map(\.label).filter { !$0.isEmpty }, ["0点", "12点", "23点"])
+        XCTAssertEqual(state.trendRefCeilingText, "100M/h")
+        XCTAssertEqual(state.trendMidpointText, "50M")
+        XCTAssertEqual(
+            MenuTrendSelection.nearestBar(in: state.trendBars, xLocation: 12, width: 320, spacing: 4)?.id,
+            points[1].bucket
+        )
+
+        let largePoints = points.map { point in
+            MobileTrendPoint(
+                bucket: point.bucket, label: point.label,
+                tokens: point.bucket.hasSuffix("00:00:00+01:00") ? 2_000_000_000 : 0,
+                inputTokens: 0, outputTokens: 0, cacheTokens: 0, cacheRatio: 0
+            )
+        }
+        let largeSource = MobileSummary(
+            schemaVersion: source.schemaVersion, client: source.client,
+            generatedAt: source.generatedAt, timezone: source.timezone,
+            period: source.period,
+            trend: MobileTrend(period: "today", granularity: "hour", startDate: "2026-06-02", endDate: "2026-06-02", points: largePoints),
+            sources: source.sources, breakdown: source.breakdown, limits: source.limits,
+            serviceTimezone: source.serviceTimezone
+        )
+        let largeState = MenuBarViewModel.build(
+            from: largeSource, selectedPeriodID: "today", now: try date("2026-06-03T01:00:00+01:00"),
+            deviceTimeZone: shanghaiTZForTests
+        )
+        XCTAssertEqual(largeState.trendRefCeilingText, "5B/h")
+        XCTAssertEqual(largeState.trendMidpointText, "2.5B")
+    }
+
     func testHourlyTrendLabelsUseServiceTimezoneAndHourlyCeiling() throws {
         let summary = try loadFixture()
         let points = (0..<24).map { hour in
@@ -95,6 +150,7 @@ final class MenuBarViewModelTests: XCTestCase {
         XCTAssertEqual(state.trendBars.indices.filter { !state.trendBars[$0].label.isEmpty }, [0, 12, 23])
         XCTAssertEqual(state.trendBars.map(\.label).filter { !$0.isEmpty }, ["服务时区 0点", "服务时区 12点", "服务时区 23点"])
         XCTAssertEqual(state.trendRefCeilingText, "100M/h")
+        XCTAssertEqual(state.trendMidpointText, "50M")
         XCTAssertEqual(
             MenuTrendSelection.nearestBar(in: state.trendBars, xLocation: 12, width: 320, spacing: 4)?.id,
             points[1].bucket
@@ -329,9 +385,7 @@ final class MenuBarViewModelTests: XCTestCase {
         XCTAssertTrue(state.trendBars[1].label.isEmpty)
         XCTAssertEqual(state.trendBars[1].tooltipTitle, "01:00")
 
-        // #186：本机时区（America/Los_Angeles）与 summary.timezone（Asia/Shanghai）当前 UTC
-        // 偏移不同时，hour 粒度横轴标签必须加「北京 」前缀说明——小时数字本身仍是 summary 时区
-        // 的小时（bucket 不变），只是多了一层标注,不影响 tooltipTitle（仍是 "HH:mm"，未改动）。
+        // 今天的标题和小时轴保持简洁；小时 tooltip 仍提供完整时分信息。
         let laState = MenuBarViewModel.build(
             from: today,
             selectedPeriodID: "today",

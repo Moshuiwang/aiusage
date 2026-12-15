@@ -7,6 +7,7 @@ struct MenuBarPopoverView: View {
     var onQuit: (() -> Void)?
     var onMore: (() -> Void)?
     @State private var periodMenuOpen = false
+    @State private var showPlanValue = false
     /// 最近一次数据就绪时的整窗高度；切到无缓存周期、加载期间用它托住面板，不塌成空状态。
     @State private var settledHeight: CGFloat = 0
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -36,6 +37,24 @@ struct MenuBarPopoverView: View {
     // #259：上限加在整个 VStack（标题栏 + 内容）上，ScrollView 拿剩余高度；只夹滚动区时
     // 标题栏会把弹窗总高推出屏幕。
     var body: some View {
+        PopoverPageLayout(activeIndex: showPlanValue ? 1 : 0) {
+            homePage
+                .opacity(showPlanValue ? 0 : 1)
+                .allowsHitTesting(!showPlanValue)
+                .accessibilityHidden(showPlanValue)
+            if showPlanValue {
+                PlanValueView(
+                    settingsRoot: model.planSettingsRoot,
+                    fetch: { try await model.fetchPlanValue() },
+                    onBack: { showPlanValue = false }
+                )
+                .frame(width: MenuBarPopoverLayout.width)
+                .frame(maxHeight: maxPopoverHeight)
+            }
+        }
+    }
+
+    private var homePage: some View {
         VStack(spacing: 0) {
             header
             if !model.hasConfig {
@@ -64,7 +83,7 @@ struct MenuBarPopoverView: View {
     }
 
     private func recordSettledHeight(_ height: CGFloat) {
-        guard !isLoadingNewPeriod else { return }
+        guard !showPlanValue, !isLoadingNewPeriod else { return }
         settledHeight = height
     }
 
@@ -181,7 +200,10 @@ struct MenuBarPopoverView: View {
             }
 
             if model.hasLoadedUsableSummary {
-                MenuBarUsageSectionView(model: model, periodMenuOpen: $periodMenuOpen)
+                MenuBarUsageSectionView(model: model, periodMenuOpen: $periodMenuOpen) {
+                    periodMenuOpen = false
+                    showPlanValue = true
+                }
             } else {
                 Text(model.isLoading ? "正在读取所选日期…" : "所选日期暂无可用数据")
                     .font(.callout).foregroundStyle(.secondary)
@@ -189,7 +211,7 @@ struct MenuBarPopoverView: View {
             }
 
             if !model.state.serverCards.isEmpty {
-                MenuBarServerListView(cards: model.state.serverCards)
+                MenuBarServerListView(cards: model.state.serverCards, values: model.summary.period.apiValue?.devices ?? [:])
             }
         }
         .padding(.horizontal, 10)
@@ -200,6 +222,19 @@ struct MenuBarPopoverView: View {
 
     private var secondaryTextColor: Color {
         Color(nsColor: .secondaryLabelColor)
+    }
+}
+
+// Only the visible page sizes the popover. Keeping the home view mounted preserves its scroll position.
+private struct PopoverPageLayout: Layout {
+    var activeIndex: Int
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        subviews[activeIndex].sizeThatFits(proposal)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews[activeIndex].place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
     }
 }
 

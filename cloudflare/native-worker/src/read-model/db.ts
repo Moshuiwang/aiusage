@@ -283,6 +283,7 @@ async function fetchHourlyModelRows(
   machineFilter?: string | null,
   accountFilter?: string | null,
   identities: Record<string, SourceIdentity> = {},
+  priceModels = false,
 ): Promise<ModelRow[]> {
   const [startInclusive, endExclusive] = periodWindowBounds(startDate, endDate, timezone);
   const periodWhere = startInclusive === null
@@ -292,7 +293,7 @@ async function fetchHourlyModelRows(
   const rows = await all<Record<string, unknown>>(
     db,
     `
-      SELECT f.source_id, f.window_start, f.agent, f.machine_id,
+      SELECT f.source_id, f.window_start, f.agent, f.machine_id, f.ai_provider,
              COALESCE(m.machine_name, f.machine_id) AS machine_name, f.os_user,
              hm.model AS model_name, hm.input_tokens, hm.output_tokens,
              hm.cache_creation_tokens, hm.cache_read_tokens, hm.total_tokens, hm.total_cost AS cost
@@ -313,12 +314,15 @@ async function fetchHourlyModelRows(
     const sourceId = str(row.source_id);
     const agent = str(row.agent);
     const modelName = str(row.model_name || "unknown");
-    const key = `${itemKey(sourceId, date, agent)}\u0000${modelName}`;
+    const provider = str(row.ai_provider);
+    const priceDay = priceModels ? new Date(str(row.window_start)).toISOString().slice(0, 10) : "";
+    const key = `${itemKey(sourceId, date, agent)}\u0000${modelName}` + (priceModels ? `\u0000${provider}\u0000${priceDay}` : "");
     const current = aggregated.get(key) ?? {
       source_id: sourceId,
       date,
       agent,
       model_name: modelName,
+      ...(priceModels ? { provider, priceDay } : {}),
       input_tokens: 0,
       output_tokens: 0,
       cache_creation_tokens: 0,
