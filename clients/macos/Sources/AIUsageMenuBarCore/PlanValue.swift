@@ -79,6 +79,7 @@ public struct PlanValueRow: Identifiable, Sendable {
     public let start: Date
     public let end: Date
     public let billingDay: Int
+    public let usesCalendarMonth: Bool
     public let daysLeft: Int
     public let isCurrent: Bool
     public let hasData: Bool
@@ -104,6 +105,8 @@ public struct PlanValueResponse: Codable, Sendable {
         public let lastSeenAt: String?
         public let days: [Day]
 
+        fileprivate var isAntigravity: Bool { provider == "google" && plan == "antigravity" }
+
         fileprivate var title: String {
             switch (provider, plan) {
             case ("claude", "max_20x"): return "Claude Ultra"
@@ -111,6 +114,7 @@ public struct PlanValueResponse: Codable, Sendable {
             case ("codex", "pro"): return "ChatGPT Pro"
             case ("codex", "prolite"): return "ChatGPT Pro Lite"
             case ("codex", "team"), ("codex", "business"): return "ChatGPT Business"
+            case ("google", "antigravity"): return "Antigravity"
             case ("codex", _): return "ChatGPT " + MenuBarViewModel.planDisplayName(plan)
             case ("claude", _): return "Claude " + MenuBarViewModel.planDisplayName(plan)
             default: return MenuBarViewModel.planDisplayName(plan)
@@ -122,13 +126,12 @@ public struct PlanValueResponse: Codable, Sendable {
 
     public func rows(monthsAgo: Int, settings: PlanSettings, now: Date) -> [PlanValueRow] {
         guard monthsAgo >= 0 else { return [] }
-        let context = BillingCalendar(now: now)
-        return preparedAccounts(context: context, settings: settings).flatMap { prepared in
+        return preparedAccounts(now: now, settings: settings).flatMap { prepared in
             // The ending plan in an upgrade can share the same renewal window as its replacement.
             // Include that ending portion on the first history page.
             let offsets = monthsAgo == 1 && !prepared.isLatest ? [0, 1] : [monthsAgo]
             return offsets.compactMap { offset in
-                prepared.row(offset: offset, context: context, settings: settings)
+                prepared.row(offset: offset, settings: settings)
             }
         }.sorted { ($0.provider, $0.accountID, -$0.start.timeIntervalSince1970, $0.plan) <
                    ($1.provider, $1.accountID, -$1.start.timeIntervalSince1970, $1.plan) }
@@ -136,10 +139,10 @@ public struct PlanValueResponse: Codable, Sendable {
     }
 
     public func historyMonths(settings: PlanSettings, now: Date) -> [Int] {
-        let context = BillingCalendar(now: now)
-        let offsets = preparedAccounts(context: context, settings: settings).flatMap { prepared in
-            prepared.days.keys.compactMap { day -> Int? in
-                let periodDay = prepared.periodDay(for: day, context: context)
+        let offsets = preparedAccounts(now: now, settings: settings).flatMap { prepared in
+            let context = prepared.context
+            return prepared.days.keys.compactMap { day -> Int? in
+                let periodDay = prepared.periodDay(for: day)
                 guard let currentAnchor = context.anchor(for: context.today, billingDay: prepared.billingDay),
                       let dayAnchor = context.anchor(for: periodDay, billingDay: prepared.billingDay),
                       let offset = context.calendar.dateComponents([.month], from: dayAnchor, to: currentAnchor).month,
@@ -150,11 +153,14 @@ public struct PlanValueResponse: Codable, Sendable {
         return Set(offsets).sorted()
     }
 
-    private func preparedAccounts(context: BillingCalendar, settings: PlanSettings) -> [PreparedAccount] {
+    private func preparedAccounts(now: Date, settings: PlanSettings) -> [PreparedAccount] {
+        let utc = BillingCalendar(now: now)
+        let beijing = BillingCalendar(now: now, dateOffset: 8 * 3600)
         let dated = accounts.compactMap { account -> ObservedAccount? in
+            let context = account.isAntigravity ? beijing : utc
             guard let first = context.date(account.firstDay), let last = context.date(account.lastDay),
                   first <= last, first <= context.today else { return nil }
-            return ObservedAccount(account: account, first: first, last: min(last, context.today))
+            return ObservedAccount(account: account, first: first, last: min(last, context.today), context: context)
         }
         return Dictionary(grouping: dated, by: { [$0.account.provider, $0.account.id] }).values.flatMap { group in
             let ordered = group.sorted { lhs, rhs in
@@ -164,6 +170,7 @@ public struct PlanValueResponse: Codable, Sendable {
                  rhs.account.firstSeenAt ?? rhs.account.firstDay, rhs.account.plan)
             }
             return ordered.enumerated().map { index, observation in
+                let context = observation.context
                 let graceDay = context.calendar.date(byAdding: .day, value: 1, to: observation.last) ?? observation.last
                 let days = observation.account.days.reduce(into: [Date: Day]()) { result, day in
                     guard let date = context.date(day.day), date >= observation.first,
@@ -185,6 +192,7 @@ private struct ObservedAccount {
     let account: PlanValueResponse.Account
     let first: Date
     let last: Date
+    let context: BillingCalendar
 }
 
 private struct PreparedAccount {
@@ -193,9 +201,13 @@ private struct PreparedAccount {
     let billingDay: Int
     let previous: ObservedAccount?
     let following: ObservedAccount?
+    var context: BillingCalendar { observed.context }
     var isLatest: Bool { following == nil }
+    var usesCalendarMonth: Bool {
+        billingDay == 0 && observed.account.isAntigravity
+    }
 
-    func periodDay(for day: Date, context: BillingCalendar) -> Date {
+    func periodDay(for day: Date) -> Date {
         // A renewal-day upgrade can leave a few confirmed hours on the ending
         // plan. Keep those hours in its ending bill instead of adding another bill.
         guard billingDay != 0, day == observed.last, following?.first == day,
@@ -205,7 +217,7 @@ private struct PreparedAccount {
         return context.calendar.date(byAdding: .day, value: -1, to: day) ?? day
     }
 
-    func row(offset: Int, context: BillingCalendar, settings: PlanSettings) -> PlanValueRow? {
+    func row(offset: Int, settings: PlanSettings) -> PlanValueRow? {
         guard let anchor = context.anchor(for: context.today, billingDay: billingDay),
               let startMonth = context.calendar.date(byAdding: .month, value: -offset, to: anchor),
               let endMonth = context.calendar.date(byAdding: .month, value: 1, to: startMonth),
@@ -218,13 +230,13 @@ private struct PreparedAccount {
         let isCurrent = isLatest && offset == 0
         let hasUpgrade = previous != nil
         let start = hasUpgrade ? max(nominalStart, observed.first) : nominalStart
-        let renewalDay = periodDay(for: observed.last, context: context) < observed.last ? observed.last : nil
+        let renewalDay = periodDay(for: observed.last) < observed.last ? observed.last : nil
         if renewalDay == nominalStart { return nil }
         let end = if isLatest { nominalEnd }
                   else if renewalDay == nominalEnd { observedEnd }
                   else { min(nominalEnd, observedEnd) }
         guard start < end, observed.first < end, isCurrent || observedEnd > start else { return nil }
-        if isCurrent, observedEnd <= start,
+        if isCurrent, !observed.account.isAntigravity, observedEnd <= start,
            let age = context.calendar.dateComponents([.day], from: observed.last, to: context.today).day,
            age > 7 { return nil }
 
@@ -239,14 +251,15 @@ private struct PreparedAccount {
         let coverageEnd = isCurrent ? context.today : min(nominalEnd, end)
         let firstSeen = account.firstSeenAt.flatMap(context.timestamp)
         let coversStart = firstSeen.map { $0 <= start } ?? (observed.first < start)
-        let hasFullCoverage = billingDay != 0 && coversStart && observed.last >= coverageEnd
+        let hasFullCoverage = (billingDay != 0 || usesCalendarMonth) && coversStart && observed.last >= coverageEnd
         let fee = settings.periodFee(rowID: id) ?? (isShortPeriod ? nil : settings.fee(for: account))
         return PlanValueRow(
             id: id, accountID: account.id, provider: account.provider, plan: account.plan, title: account.title,
             fee: fee,
             nano: totals.nano, tokens: totals.tokens, priced: totals.priced, start: start, end: end,
-            billingDay: billingDay,
-            daysLeft: isCurrent ? (context.calendar.dateComponents([.day], from: context.today, to: end).day ?? 0) : 0,
+            billingDay: billingDay, usesCalendarMonth: usesCalendarMonth,
+            daysLeft: isCurrent && !usesCalendarMonth
+                ? (context.calendar.dateComponents([.day], from: context.today, to: end).day ?? 0) : 0,
             isCurrent: isCurrent, hasData: !usedDays.isEmpty,
             hasFullCoverage: hasFullCoverage,
             isShortPeriod: isShortPeriod
@@ -258,12 +271,15 @@ private struct BillingCalendar {
     let calendar: Calendar
     let formatter: DateFormatter
     let today: Date
+    private let dateOffset: TimeInterval
 
-    init(now: Date) {
+    init(now: Date, dateOffset: TimeInterval = 0) {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
         self.calendar = calendar
-        self.today = calendar.startOfDay(for: now)
+        self.dateOffset = dateOffset
+        // Keep dates at UTC midnight as date labels even for Beijing billing.
+        self.today = calendar.startOfDay(for: now.addingTimeInterval(dateOffset))
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.calendar = calendar
@@ -278,8 +294,9 @@ private struct BillingCalendar {
     }
 
     func timestamp(_ value: String) -> Date? {
-        (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(value)) ??
+        let absolute = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(value)) ??
             (try? Date.ISO8601FormatStyle().parse(value))
+        return absolute?.addingTimeInterval(dateOffset)
     }
 
     // Use the first of the month as the arithmetic anchor so a short February

@@ -99,7 +99,8 @@ export default {
           // Cache availability must not affect history reads.
         }
       }
-      const response = json(await buildPlanValue(env.AIUSAGE_DB, referenceTime(env)), 200, summaryResponseHeaders("MISS"));
+      const includeAntigravity = url.searchParams.get("include") === "agy";
+      const response = json(await buildPlanValue(env.AIUSAGE_DB, referenceTime(env), includeAntigravity), 200, summaryResponseHeaders("MISS"));
       if (cacheKey) {
         try {
           await caches.default.put(cacheKey, cacheableSummaryResponse(response.clone()));

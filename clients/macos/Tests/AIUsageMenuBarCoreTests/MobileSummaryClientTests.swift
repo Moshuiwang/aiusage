@@ -11,7 +11,7 @@ final class MobileSummaryClientTests: XCTestCase {
         ), transport: transport)
         _ = try await client.loadPlanValue()
         let request = try XCTUnwrap(transport.requests.first)
-        XCTAssertEqual(request.url?.absoluteString, "https://example.org/api/plan-value")
+        XCTAssertEqual(request.url?.absoluteString, "https://example.org/api/plan-value?include=agy")
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer test-token")
     }
 

@@ -229,6 +229,11 @@ final class MenuBarAppModel: ObservableObject {
         }
     }
 
+    private let planCache = PlanValueCache()
+    var cachedPlanValue: PlanValueResponse? {
+        planCache.snapshot(for: loadRuntimeConfig(paths) ?? config, at: now())
+    }
+
     var planSettingsRoot: URL { paths.root }
 
     func fetchPlanValue() async throws -> PlanValueResponse {
@@ -237,7 +242,9 @@ final class MenuBarAppModel: ObservableObject {
             throw MobileSummaryClientError.invalidURL
         }
         let request = requestConfig(runtime, baseURL: baseURL, selection: selection, timezone: deviceTimezone)
-        return try await MobileSummaryClient(config: request).loadPlanValue()
+        return try await planCache.load(for: runtime, at: now()) {
+            try await MobileSummaryClient(config: request).loadPlanValue()
+        }
     }
 
     private func requestConfig(
@@ -375,6 +382,7 @@ final class MenuBarAppModel: ObservableObject {
     /// 用户手动「立即同步」：标题栏按钮与 ⋯ 菜单共用。行为不变——无条件强刷当前选中期。
     /// 选中今天时 refreshToday 本身会强制刷新当前期，不能再额外 refresh，避免重复请求。
     func syncNow() {
+        planCache.invalidate()
         if selection != MenuPeriodSelection(periodID: "today") { refresh(force: true) }
         refreshToday()
     }
