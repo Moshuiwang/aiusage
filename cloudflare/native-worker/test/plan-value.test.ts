@@ -13,14 +13,14 @@ function plan(db: D1Database, provider: string, account: string, name: string, f
 
 function fact(
   db: D1Database, id: string, source: string, provider: string, start: string, end: string,
-  tokens = 100, model = "gpt-6-sol", modelTokens = tokens,
+  tokens = 100, model = "gpt-6-sol", modelTokens = tokens, agent = "codex",
 ) {
   return [
     db.prepare(`INSERT INTO usage_hourly_facts (
       fact_id, source_id, machine_id, os_user, ai_provider, ai_account_id, agent, client, window_start, window_end,
       timezone, input_tokens, total_tokens, attribution_confidence, provenance, first_seen_at, last_seen_at
-    ) VALUES (?, ?, ?, 'test', ?, 'unconfirmed', 'codex', 'codex', ?, ?, 'UTC', ?, ?, 'unconfirmed', 'mswusage', ?, ?)`)
-      .bind(id, source, source, provider, start, end, tokens, tokens, end, end),
+    ) VALUES (?, ?, ?, 'test', ?, 'unconfirmed', ?, ?, ?, ?, 'UTC', ?, ?, 'unconfirmed', 'mswusage', ?, ?)`)
+      .bind(id, source, source, provider, agent, agent, start, end, tokens, tokens, end, end),
     db.prepare(`INSERT INTO usage_hourly_models (
       fact_id, model, input_tokens, total_tokens, first_seen_at, last_seen_at
     ) VALUES (?, ?, ?, ?, ?, ?)`).bind(id, model, modelTokens, modelTokens, end, end),
@@ -94,5 +94,67 @@ test("history skips overlapping source observations and plans that cannot be dis
       expect.objectContaining({ id: "new", plan: "team", days: [] }),
       expect.objectContaining({ id: "old", plan: "plus", days: [{ day, nano: 200_000, tokens: 100, priced: 100 }] }),
     ]);
+  });
+});
+
+test("AGY opt-in values Google-backed tool usage across devices without mixing independent subscriptions", async () => {
+  await withWorker({ now }, async ({ db, fetchRaw }) => {
+    const path = "/api/plan-value";
+    const first = "2026-09-14T23:00:00Z";
+    const firstEnd = "2026-09-15T00:00:00Z";
+    const last = "2026-12-15T03:00:00+04:00";
+    const lastEnd = "2026-12-15T04:00:00+04:00";
+    await db.batch([
+      observation(db, "server", "claude", "claude-id", first, now),
+      plan(db, "claude", "claude-id", "pro", first, now),
+      ...fact(db, "agy-old", "laptop", "antigravity", first, firstEnd, 100, "gemini-3.8-flash"),
+      ...fact(db, "agy-other-device", "server", "google", first, firstEnd, 100, "claude-opus-5-high", 100, "antigravity"),
+      ...fact(db, "agy-unpriced", "laptop", "antigravity", last, lastEnd, 300, "unknown"),
+      ...fact(db, "other-google-tool", "server", "google", last, lastEnd, 100, "gemini-3.8-flash", 100, "gemini"),
+      ...fact(db, "claude", "server", "anthropic", last, lastEnd, 100, "claude-opus-5-high", 100, "claude"),
+    ]);
+    const accounts = async (suffix: string) => {
+      const response = await fetchRaw({ method: "GET", path: path + suffix, auth: true });
+      expect(response.status).toBe(200);
+      return JSON.parse(response.body.toString()).accounts;
+    };
+    const claude = expect.objectContaining({ provider: "claude", id: "claude-id", days: [
+      { day: "2026-12-14", nano: 500_000, tokens: 100, priced: 100 },
+    ] });
+    expect(await accounts("")).toEqual([claude]);
+    expect(await accounts("?include=google")).toEqual([claude]);
+    expect(await accounts("?include=agy")).toEqual([claude, {
+      id: "agy-all", provider: "google", plan: "antigravity",
+      firstDay: "2026-09-15", lastDay: "2026-12-15",
+      firstSeenAt: "2026-09-14T23:00:00.000Z", lastSeenAt: "2026-12-14T23:00:00.000Z",
+      days: [
+        { day: "2026-09-15", nano: 575_000, tokens: 200, priced: 200 },
+        { day: "2026-12-15", nano: 0, tokens: 300, priced: 0 },
+      ],
+    }]);
+  });
+});
+
+test("AGY follows Beijing month boundaries while price changes take effect in UTC", async () => {
+  await withWorker({ now: "2027-01-01T12:00:00Z" }, async ({ db, fetchRaw }) => {
+    const agyFact = (id: string, start: string, end: string) =>
+      fact(db, id, "ag-device", "antigravity", start, end, 100, "gemini-3.8-flash");
+    await db.batch([
+      ...agyFact("before-earliest-month", "2026-06-30T15:00:00Z", "2026-06-30T16:00:00Z"),
+      ...agyFact("first-beijing-hour", "2026-06-30T16:00:00Z", "2026-06-30T17:00:00Z"),
+      ...agyFact("before-beijing-new-year", "2026-12-31T15:00:00Z", "2026-12-31T16:00:00Z"),
+      ...agyFact("first-beijing-hour-of-year", "2026-12-31T16:00:00Z", "2026-12-31T17:00:00Z"),
+      ...agyFact("new-utc-price", "2027-01-01T00:00:00Z", "2027-01-01T01:00:00Z"),
+    ]);
+    const response = await fetchRaw({ method: "GET", path: "/api/plan-value?include=agy", auth: true });
+    expect(response.status).toBe(200);
+    expect(JSON.parse(response.body.toString()).accounts).toEqual([expect.objectContaining({
+      firstDay: "2026-07-01", firstSeenAt: "2026-06-30T16:00:00.000Z", lastDay: "2027-01-01",
+      days: [
+        { day: "2026-07-01", nano: 75_000, tokens: 100, priced: 100 },
+        { day: "2026-12-31", nano: 75_000, tokens: 100, priced: 100 },
+        { day: "2027-01-01", nano: 225_000, tokens: 200, priced: 200 },
+      ],
+    })]);
   });
 });

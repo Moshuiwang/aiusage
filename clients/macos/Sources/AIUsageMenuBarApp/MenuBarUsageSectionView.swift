@@ -61,10 +61,10 @@ struct MenuBarUsageSectionView: View {
                         .fixedSize()
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
-                        .foregroundStyle(selectedRowTextColor)
-                        .background(selectedRowBackgroundColor, in: Capsule())
+                        .foregroundStyle(Color.accentColor)
                     }
-                    .buttonStyle(.hoverHighlight(Capsule()))
+                    .buttonStyle(.hoverHighlight(RoundedRectangle(cornerRadius: 5)))
+                    .focusable(false)
                 }
             }
 

@@ -1,6 +1,6 @@
 import { estimate } from "./api-value";
 
-type Provider = "codex" | "claude";
+type Provider = "codex" | "claude" | "google";
 type ValueDay = { day: string; nano: number; tokens: number; priced: number };
 type PlanAccount = {
   id: string; provider: Provider; plan: string;
@@ -9,7 +9,7 @@ type PlanAccount = {
 };
 type PlanUsageRow = {
   provider: Provider; id: string; plan: string; first_seen: string; last_seen: string;
-  day: string | null; model_name: string | null;
+  first_day: string; last_day: string; day: string | null; price_day: string | null; model_name: string | null;
   input_tokens: number; output_tokens: number; cache_creation_tokens: number; cache_read_tokens: number; total_tokens: number;
 };
 
@@ -51,8 +51,28 @@ const QUERY = `
       ), p.last_seen + 0.25)) AS through
     FROM plan_ranges p
     WHERE p.provider IS NOT NULL AND p.last_seen >= julianday(?1) AND p.first_seen <= julianday(?2)
+  ), antigravity_facts AS MATERIALIZED (
+    SELECT f.fact_id, julianday(f.window_start) AS started, date(f.window_start, '+8 hours') AS day,
+           date(f.window_start) AS price_day, f.total_tokens
+    FROM usage_hourly_facts f INDEXED BY idx_usage_hourly_facts_window_julianday
+    WHERE ?3 = 1
+      AND julianday(f.window_start) >= julianday(?4) AND julianday(f.window_start) < julianday(?2)
+      AND f.total_tokens > 0 AND julianday(f.window_end) > julianday(f.window_start)
+      AND (
+        lower(trim(f.ai_provider)) = 'antigravity'
+        OR (lower(trim(f.ai_provider)) IN ('google', 'gemini') AND (
+          lower(trim(f.agent)) = 'antigravity' OR lower(trim(f.client)) = 'antigravity'
+          OR f.provenance = 'mswusage_antigravity_token_count'
+        ))
+      )
+  ), catalog AS (
+    SELECT provider, id, plan, first_seen, last_seen FROM plans
+    UNION ALL
+    SELECT 'google', 'agy-all', 'antigravity', MIN(started), MAX(started)
+    FROM antigravity_facts
+    HAVING COUNT(*) > 0
   ), facts AS MATERIALIZED (
-    SELECT f.fact_id, s.provider, s.id, p.plan, date(f.window_start) AS day, f.total_tokens
+    SELECT f.fact_id, s.provider, s.id, p.plan, date(f.window_start) AS day, date(f.window_start) AS price_day, f.total_tokens
     FROM usage_hourly_facts f INDEXED BY idx_usage_hourly_facts_window_julianday
     JOIN sources s ON s.source_id = f.source_id AND s.provider = ${providerColumn("f.ai_provider")}
     JOIN plans p ON p.provider = s.provider AND p.id = s.id
@@ -72,28 +92,30 @@ const QUERY = `
         WHERE c.provider = p.provider AND c.id = p.id AND c.plan <> p.plan
           AND c.first_seen < julianday(f.window_end) AND c.last_seen >= julianday(f.window_start)
       )
+    UNION ALL
+    SELECT fact_id, 'google', 'agy-all', 'antigravity', day, price_day, total_tokens FROM antigravity_facts
   ), totals AS (
-    SELECT provider, id, plan, day, NULL AS model_name,
+    SELECT provider, id, plan, day, NULL AS price_day, NULL AS model_name,
            0 AS input_tokens, 0 AS output_tokens, 0 AS cache_creation_tokens, 0 AS cache_read_tokens,
            SUM(total_tokens) AS total_tokens
     FROM facts
     GROUP BY provider, id, plan, day
   ), models AS (
-    SELECT f.provider, f.id, f.plan, f.day, m.model AS model_name,
+    SELECT f.provider, f.id, f.plan, f.day, f.price_day, m.model AS model_name,
            m.input_tokens, m.output_tokens, m.cache_creation_tokens, m.cache_read_tokens,
            m.total_tokens, f.total_tokens AS fact_tokens,
            SUM(MAX(m.total_tokens, 0)) OVER (PARTITION BY f.fact_id) AS model_tokens
     FROM facts f
     JOIN usage_hourly_models m ON m.fact_id = f.fact_id
   ), daily_models AS (
-    SELECT provider, id, plan, day, model_name, SUM(input_tokens) AS input_tokens,
+    SELECT provider, id, plan, day, price_day, model_name, SUM(input_tokens) AS input_tokens,
            SUM(output_tokens) AS output_tokens, SUM(cache_creation_tokens) AS cache_creation_tokens,
            SUM(cache_read_tokens) AS cache_read_tokens, SUM(total_tokens) AS total_tokens
     FROM models
     WHERE model_tokens <= fact_tokens AND total_tokens > 0
       AND MIN(input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens) >= 0
       AND total_tokens = input_tokens + output_tokens + cache_creation_tokens + cache_read_tokens
-    GROUP BY provider, id, plan, day, model_name
+    GROUP BY provider, id, plan, day, price_day, model_name
   ), usage AS (
     SELECT * FROM totals
     UNION ALL
@@ -102,16 +124,23 @@ const QUERY = `
   SELECT p.provider, p.id, p.plan,
          strftime('%Y-%m-%dT%H:%M:%fZ', p.first_seen) AS first_seen,
          strftime('%Y-%m-%dT%H:%M:%fZ', p.last_seen) AS last_seen,
-         u.day, u.model_name, u.input_tokens, u.output_tokens, u.cache_creation_tokens,
+         date(p.first_seen, CASE WHEN p.provider = 'google' THEN '+8 hours' ELSE '+0 hours' END) AS first_day,
+         date(p.last_seen, CASE WHEN p.provider = 'google' THEN '+8 hours' ELSE '+0 hours' END) AS last_day,
+         u.day, u.price_day, u.model_name, u.input_tokens, u.output_tokens, u.cache_creation_tokens,
          u.cache_read_tokens, u.total_tokens
-  FROM plans p LEFT JOIN usage u ON u.provider = p.provider AND u.id = p.id AND u.plan = p.plan
+  FROM catalog p LEFT JOIN usage u ON u.provider = p.provider AND u.id = p.id AND u.plan = p.plan
   ORDER BY p.provider, p.id, p.plan, u.day
 `;
 
-export async function buildPlanValue(db: D1Database, now: Date): Promise<{ accounts: PlanAccount[] }> {
+export async function buildPlanValue(db: D1Database, now: Date, includeAntigravity = false): Promise<{ accounts: PlanAccount[] }> {
   // Include the six complete UTC calendar months preceding the current partial month.
   const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 6, 1));
-  const { results } = await db.prepare(QUERY).bind(start.toISOString(), now.toISOString()).all<PlanUsageRow>();
+  // AGY follows the homepage's Beijing calendar for reporting and keeps UTC for prices.
+  const beijingOffset = 8 * 60 * 60 * 1000;
+  const beijingNow = new Date(now.getTime() + beijingOffset);
+  const beijingStart = new Date(Date.UTC(beijingNow.getUTCFullYear(), beijingNow.getUTCMonth() - 6, 1) - beijingOffset);
+  const { results } = await db.prepare(QUERY)
+    .bind(start.toISOString(), now.toISOString(), Number(includeAntigravity), beijingStart.toISOString()).all<PlanUsageRow>();
   const accounts = new Map<string, { summary: PlanAccount; days: Map<string, ValueDay> }>();
   for (const row of results) {
     const key = JSON.stringify([row.provider, row.id, row.plan]);
@@ -120,7 +149,7 @@ export async function buildPlanValue(db: D1Database, now: Date): Promise<{ accou
       const summary = {
         id: row.id, provider: row.provider, plan: row.plan,
         firstSeenAt: row.first_seen, lastSeenAt: row.last_seen,
-        firstDay: row.first_seen.slice(0, 10), lastDay: row.last_seen.slice(0, 10), days: [],
+        firstDay: row.first_day, lastDay: row.last_day, days: [],
       };
       entry = { summary, days: new Map() };
       accounts.set(key, entry);
@@ -135,7 +164,7 @@ export async function buildPlanValue(db: D1Database, now: Date): Promise<{ accou
     if (row.model_name === null) {
       value.tokens = row.total_tokens;
     } else {
-      const nano = estimate({ ...row, model_name: row.model_name, date: row.day });
+      const nano = estimate({ ...row, model_name: row.model_name, date: row.day, priceDay: row.price_day ?? row.day });
       if (nano !== null) {
         value.nano += nano;
         value.priced += row.total_tokens;

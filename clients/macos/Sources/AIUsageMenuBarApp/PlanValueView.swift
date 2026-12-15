@@ -4,6 +4,7 @@ import SwiftUI
 
 struct PlanValueView: View {
     let settingsRoot: URL
+    var cached: @MainActor () -> PlanValueResponse? = { nil }
     let fetch: @MainActor () async throws -> PlanValueResponse
     let onBack: () -> Void
 
@@ -51,6 +52,10 @@ struct PlanValueView: View {
                 }
                 let rows = offset.map { response.rows(monthsAgo: $0, settings: settings, now: now) } ?? []
 
+                if loadFailed {
+                    Button("刷新失败，当前为上次数据 · 重试") { loadAttempt += 1 }
+                        .font(.caption).buttonStyle(.plain).foregroundStyle(.orange)
+                }
                 periodPicker
                 if period == .history, let selection {
                     historyPicker(months: months, selection: selection)
@@ -86,12 +91,16 @@ struct PlanValueView: View {
         }
         .task(id: loadAttempt) {
             settings = PlanSettings.load(root: settingsRoot)
+            response = cached()
+            loadFailed = false
             do {
                 let value = try await fetch()
                 try Task.checkCancellation()
                 response = value
             } catch {
-                if !Task.isCancelled { loadFailed = true }
+                guard !Task.isCancelled else { return }
+                if PlanValueCache.denied(error) { response = nil }
+                loadFailed = true
             }
         }
     }
@@ -170,7 +179,7 @@ struct PlanValueView: View {
                 }
             }
             HStack(alignment: .firstTextBaseline) {
-                Text(row.billingDay > 0 ? Self.dateRange(row.start, row.end) : "账期待设置")
+                Text(row.usesCalendarMonth ? Self.date(row.start, format: "M月") + " · 自然月" : row.billingDay > 0 ? Self.dateRange(row.start, row.end) : "账期待设置")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                 Spacer(minLength: 6)
@@ -185,11 +194,12 @@ struct PlanValueView: View {
             Divider()
             HStack(alignment: .top, spacing: 12) {
                 let estimate = Self.estimate(row)
-                let estimateText = estimate.map { Self.estimateText($0, partial: Self.isPartial(row)) }
-                    ?? (row.billingDay == 0 ? "—" : row.hasData ? "暂无价格" : "暂无用量")
-                metric("API 估值", estimateText, prominent: true)
-                let returnText = Self.multiple(value: estimate, fee: row.fee, partial: Self.isPartial(row))
-                metric("回报倍数", returnText, trailing: true, prominent: true)
+                let estimateText = estimate.map(Self.currency)
+                    ?? (row.billingDay == 0 && !row.usesCalendarMonth ? "—" : row.hasData ? "暂无价格" : "暂无用量")
+                metric(row.isCurrent ? "当前用量 API 估值" : "账期用量 API 估值", estimateText, prominent: true)
+                    .help(Self.estimateHelp(row))
+                let usage = (row.billingDay > 0 || row.usesCalendarMonth) && row.hasData ? TokenFormat.compact(row.tokens) : "—"
+                metric("已用 Token", usage, trailing: true, prominent: true)
             }
         }
         .padding(10)
@@ -281,20 +291,22 @@ struct PlanValueView: View {
     }
 
     private func totals(_ rows: [PlanValueRow]) -> some View {
-        let rows = rows.filter { $0.billingDay > 0 }
+        let rows = rows.filter { $0.billingDay > 0 || $0.usesCalendarMonth }
         let fees = rows.compactMap(\.fee)
         let estimates = rows.compactMap(Self.estimate)
         let fee = fees.isEmpty ? nil : fees.reduce(0, +)
         let estimate = estimates.isEmpty ? nil : estimates.reduce(0, +)
-        let partial = estimates.count != rows.count || rows.contains(where: Self.isPartial)
+        let usage = rows.filter(\.hasData).map(\.tokens)
 
         return VStack(spacing: 0) {
             Divider()
             HStack(alignment: .top, spacing: 10) {
-                metric(rows.contains(where: Self.editsPeriodFee) ? "费用合计" : "月费合计",
-                       fee.map { Self.estimateText($0, partial: fees.count != rows.count) } ?? "—")
-                metric("估值合计", estimate.map { Self.estimateText($0, partial: partial) } ?? "—")
-                metric("总回报", Self.multiple(value: estimate, fee: fees.count == rows.count ? fee : nil, partial: partial), trailing: true)
+                metric(fees.count < rows.count ? "已知费用" : rows.contains(where: Self.editsPeriodFee) ? "费用合计" : "月费合计",
+                       fee.map(Self.currency) ?? "—")
+                    .help(fees.count < rows.count ? "仅合计已设置的费用" : "所选账期的费用合计")
+                metric("估值合计", estimate.map(Self.currency) ?? "—")
+                    .help("仅合计已匹配套餐且有价格的用量")
+                metric("Token 合计", usage.isEmpty ? "—" : TokenFormat.compact(usage.reduce(0, +)), trailing: true)
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 10)
@@ -339,7 +351,7 @@ struct PlanValueView: View {
     private static func renewalText(_ row: PlanValueRow) -> String {
         guard row.billingDay > 0 else { return "设置续费日" }
         guard row.isCurrent else { return "每月 \(row.billingDay) 日续费" }
-        return date(row.end, format: "M/d") + " 续费 · " + (row.daysLeft <= 0 ? "今天" : "剩 \(row.daysLeft) 天")
+        return date(row.end, format: "M月d日") + "续费 · " + (row.daysLeft <= 0 ? "今天" : "剩 \(row.daysLeft) 天")
     }
 
     private static func renewalColor(_ row: PlanValueRow) -> Color {
@@ -350,28 +362,19 @@ struct PlanValueView: View {
     }
 
     private static func estimate(_ row: PlanValueRow) -> Double? {
-        guard row.billingDay > 0, row.hasData, row.tokens == 0 || row.priced > 0 else { return nil }
+        guard row.billingDay > 0 || row.usesCalendarMonth, row.hasData, row.tokens == 0 || row.priced > 0 else { return nil }
         return Double(row.nano) / 1_000_000_000
     }
 
-    private static func isPartial(_ row: PlanValueRow) -> Bool {
-        row.priced < row.tokens || !row.hasFullCoverage
+    private static func estimateHelp(_ row: PlanValueRow) -> String {
+        var lines = ["按所选账期已采集并匹配到套餐的用量估算。"]
+        if !row.hasFullCoverage { lines.append("部分时段缺少套餐记录。") }
+        if row.priced < row.tokens { lines.append("未计价 " + TokenFormat.compact(row.tokens - row.priced) + " Token。") }
+        return lines.joined(separator: "\n")
     }
 
     private static func editsPeriodFee(_ row: PlanValueRow) -> Bool {
         row.isShortPeriod || !row.isCurrent
-    }
-
-    private static func multiple(value: Double?, fee: Double?, partial: Bool) -> String {
-        guard let value, let fee, fee > 0 else { return "—" }
-        let ratio = value / fee
-        guard ratio.isFinite else { return "—" }
-        let formatted = ratio.formatted(.number.precision(.fractionLength(0...1)))
-        return (partial ? "~" : "") + formatted + "×"
-    }
-
-    private static func estimateText(_ amount: Double, partial: Bool) -> String {
-        (partial ? "~" : "") + currency(amount)
     }
 
     private static func currency(_ amount: Double) -> String {

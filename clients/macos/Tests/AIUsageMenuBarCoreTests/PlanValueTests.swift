@@ -100,6 +100,7 @@ final class PlanValueTests: XCTestCase {
         XCTAssertFalse(current.hasData)
         XCTAssertFalse(current.hasFullCoverage)
         XCTAssertEqual(current.billingDay, 0)
+        XCTAssertFalse(current.usesCalendarMonth)
         XCTAssertNil(current.fee)
         let october = try XCTUnwrap(response.rows(monthsAgo: 2, settings: settings, now: today).first)
         XCTAssertTrue(october.hasData)
@@ -120,6 +121,85 @@ final class PlanValueTests: XCTestCase {
         XCTAssertEqual(previous.title, "ChatGPT Business")
         XCTAssertEqual(previous.tokens, 10)
         XCTAssertEqual(response.historyMonths(settings: settings, now: today), [1])
+    }
+
+    func testAntigravityUsesCalendarMonthsUntilItsRenewalDayIsSet() throws {
+        let response = try decode("""
+            {"accounts":[{"id":"agy-all","provider":"google","plan":"antigravity",
+            "firstDay":"2026-10-31","lastDay":"2026-12-15",
+            "days":[{"day":"2026-11-30","nano":100,"tokens":10,"priced":10},
+                    {"day":"2026-12-01","nano":200,"tokens":20,"priced":20},
+                    {"day":"2026-12-09","nano":300,"tokens":30,"priced":30}]}]}
+            """)
+        let today = instant("2026-12-15")
+        var settings = PlanSettings()
+        let calendar = try XCTUnwrap(response.rows(monthsAgo: 0, settings: settings, now: today).first)
+        XCTAssertEqual(calendar.title, "Antigravity")
+        XCTAssertEqual(calendar.accountID, "agy-all")
+        XCTAssertTrue(calendar.usesCalendarMonth)
+        XCTAssertTrue(calendar.hasFullCoverage)
+        XCTAssertEqual(calendar.billingDay, 0)
+        XCTAssertEqual(calendar.daysLeft, 0)
+        XCTAssertNil(calendar.fee)
+        XCTAssertEqual(calendar.start, instant("2026-12-01"))
+        XCTAssertEqual(calendar.end, instant("2027-01-01"))
+        XCTAssertEqual(calendar.tokens, 50)
+        XCTAssertEqual(response.rows(monthsAgo: 1, settings: settings, now: today).first?.tokens, 10)
+        XCTAssertEqual(response.historyMonths(settings: settings, now: today), [0, 1])
+        let noJanuaryUsage = try XCTUnwrap(response.rows(
+            monthsAgo: 0, settings: settings, now: instant("2027-01-15")
+        ).first)
+        XCTAssertTrue(noJanuaryUsage.usesCalendarMonth)
+        XCTAssertFalse(noJanuaryUsage.hasData)
+        XCTAssertEqual(noJanuaryUsage.start, instant("2027-01-01"))
+
+        settings.setFee(19.99, id: "agy-all", plan: "antigravity")
+        XCTAssertEqual(response.rows(monthsAgo: 0, settings: settings, now: today).first?.fee, 19.99)
+        settings.setDay(8, id: "agy-all")
+        let billed = try XCTUnwrap(response.rows(monthsAgo: 0, settings: settings, now: today).first)
+        XCTAssertFalse(billed.usesCalendarMonth)
+        XCTAssertEqual(billed.billingDay, 8)
+        XCTAssertEqual(billed.daysLeft, 24)
+        XCTAssertEqual(billed.start, instant("2026-12-08"))
+        XCTAssertEqual(billed.end, instant("2027-01-08"))
+        XCTAssertEqual(billed.fee, 19.99)
+        XCTAssertEqual(billed.tokens, 30)
+        XCTAssertEqual(response.rows(monthsAgo: 1, settings: settings, now: today).first?.tokens, 30)
+    }
+
+    func testAntigravityStartsNewMonthAtBeijingMidnight() throws {
+        let response = try decode("""
+            {"accounts":[
+                {"id":"agy-all","provider":"google","plan":"antigravity",
+                 "firstDay":"2026-12-31","lastDay":"2027-01-01",
+                 "firstSeenAt":"2026-12-31T15:50:00Z","lastSeenAt":"2026-12-31T16:10:00Z",
+                 "days":[{"day":"2026-12-31","nano":100,"tokens":10,"priced":10},
+                         {"day":"2027-01-01","nano":200,"tokens":20,"priced":20}]},
+                {"id":"codex","provider":"codex","plan":"plus",
+                 "firstDay":"2026-12-01","lastDay":"2026-12-31",
+                 "days":[{"day":"2026-12-31","nano":300,"tokens":30,"priced":30}]}
+            ]}
+            """)
+        let now = try XCTUnwrap(ISO8601DateFormatter().date(from: "2026-12-31T16:15:00Z"))
+        var settings = PlanSettings()
+        settings.setDay(1, id: "codex")
+        let current = response.rows(monthsAgo: 0, settings: settings, now: now)
+        let agy = try XCTUnwrap(current.first { $0.accountID == "agy-all" })
+        let codex = try XCTUnwrap(current.first { $0.accountID == "codex" })
+        XCTAssertEqual(agy.start, instant("2027-01-01"))
+        XCTAssertEqual(agy.end, instant("2027-02-01"))
+        XCTAssertEqual(agy.tokens, 20)
+        XCTAssertEqual(codex.start, instant("2026-12-01"))
+        XCTAssertEqual(codex.daysLeft, 1)
+        XCTAssertEqual(codex.tokens, 30)
+        XCTAssertEqual(response.historyMonths(settings: settings, now: now), [0, 1])
+        XCTAssertEqual(response.rows(monthsAgo: 1, settings: settings, now: now).first?.tokens, 10)
+
+        settings.setDay(1, id: "agy-all")
+        let billed = try XCTUnwrap(response.rows(monthsAgo: 0, settings: settings, now: now)
+            .first { $0.accountID == "agy-all" })
+        XCTAssertEqual(billed.daysLeft, 31)
+        XCTAssertEqual(billed.tokens, 20)
     }
 
     func testSettingsPersistOverrideAndKeepSeparateAccounts() throws {

@@ -68,7 +68,7 @@ public struct MobileSummaryClient {
     }
 
     public func loadPlanValue() async throws -> PlanValueResponse {
-        var request = authorizedRequest(config.baseURL.appendingPathComponent("api/plan-value"))
+        var request = authorizedRequest(config.baseURL.appendingPathComponent("api/plan-value").appending(queryItems: [URLQueryItem(name: "include", value: "agy")]))
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 20
         return try await fetch(request, as: PlanValueResponse.self)

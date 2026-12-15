@@ -45,6 +45,7 @@ struct MenuBarPopoverView: View {
             if showPlanValue {
                 PlanValueView(
                     settingsRoot: model.planSettingsRoot,
+                    cached: { model.cachedPlanValue },
                     fetch: { try await model.fetchPlanValue() },
                     onBack: { showPlanValue = false }
                 )
