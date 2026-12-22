@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from datetime import datetime, timedelta, timezone as dt_timezone
 from pathlib import Path
 from typing import Any
@@ -88,14 +88,13 @@ def read_local_claude_jsonl_lines(
     *,
     modified_since: datetime | None = None,
     diagnostics: dict | None = None,
-) -> list[str]:
+) -> Iterator[str]:
     projects_root = Path(root) if root is not None else _default_projects_root()
     if not projects_root.exists():
         if diagnostics is not None:
             diagnostics.update({"files_scanned": 0, "read_errors": 1})
-        return []
+        return
     cutoff = modified_since.timestamp() if modified_since is not None else None
-    lines: list[str] = []
     files_scanned = 0
     read_errors = 0
     for path in sorted(projects_root.glob("**/*.jsonl")):
@@ -105,14 +104,21 @@ def read_local_claude_jsonl_lines(
             if cutoff is not None and path.stat().st_mtime < cutoff:
                 continue
             files_scanned += 1
-            lines.append(json.dumps({"type": "mswusage_file_boundary"}, separators=(",", ":")))
-            lines.extend(path.read_text(encoding="utf-8").splitlines())
+            with path.open(encoding="utf-8") as source:
+                # JSON can spell either ASCII marker with Unicode escapes.
+                file_lines = [
+                    line.removesuffix("\n") for line in source
+                    if ("assistant" in line and "usage" in line) or r"\u00" in line
+                ]
         except (OSError, UnicodeDecodeError):
             read_errors += 1
             continue
+        # Publish the boundary and lines only after the whole file was read.
+        yield '{"type":"mswusage_file_boundary"}'
+        yield from file_lines
+        del file_lines
     if diagnostics is not None:
         diagnostics.update({"files_scanned": files_scanned, "read_errors": read_errors})
-    return lines
 
 
 def _default_projects_root() -> Path:

@@ -7,8 +7,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import tracemalloc
 import unittest
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -188,7 +190,7 @@ class TestMSWusageCodex(unittest.TestCase):
     def test_missing_codex_roots_are_not_treated_as_verified_zero(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             diagnostics = {}
-            lines = read_local_codex_jsonl_lines(Path(tmp) / "missing", diagnostics=diagnostics)
+            lines = list(read_local_codex_jsonl_lines(Path(tmp) / "missing", diagnostics=diagnostics))
 
         self.assertEqual(lines, [])
         self.assertEqual(diagnostics["read_errors"], 1)
@@ -206,7 +208,7 @@ class TestMSWusageCodex(unittest.TestCase):
 
             output = io.StringIO()
             with patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}), redirect_stdout(output):
-                code = main(["mswusage-codex", "--json", "--codex-home", "~/codex-work"])
+                code = main(["mswusage-codex", "--json", "--codex-home", "~/codex-work", "--mode", "full-rescan"])
 
         self.assertEqual(code, 0)
         report = json.loads(output.getvalue())
@@ -253,7 +255,7 @@ class TestMSWusageCodex(unittest.TestCase):
                 _token_event("2026-07-16T02:00:00Z", last_total=22, cumulative_total=22)
             ))
             diagnostics = {}
-            lines = read_local_codex_jsonl_lines(root, diagnostics=diagnostics)
+            lines = list(read_local_codex_jsonl_lines(root, diagnostics=diagnostics))
 
         report = build_report(lines, timezone="UTC", read_diagnostics=diagnostics)
         self.assertEqual([row["total_tokens"] for row in report["hourly"]], [11, 22])
@@ -268,93 +270,209 @@ class TestMSWusageCodex(unittest.TestCase):
             old = archived / "rollout-old.jsonl.zst"
             recent = archived / "rollout-recent.jsonl.zst"
             old.touch()
-            recent.touch()
             cutoff = datetime.fromisoformat("2026-07-16T01:00:00+00:00")
+            event = _token_event("2026-07-16T01:00:00Z", last_total=11, cumulative_total=11)
+            recent.write_bytes(self._compress(event))
             os.utime(old, (cutoff.timestamp() - 1,) * 2)
             os.utime(recent, (cutoff.timestamp(),) * 2)
-            event = _token_event("2026-07-16T01:00:00Z", last_total=11, cumulative_total=11)
             with (
-                patch.dict(sys.modules, {"compression": None}),
-                patch("subprocess.run", return_value=subprocess.CompletedProcess(
-                    [], 0, stdout=event.encode(), stderr=b""
-                )) as run,
+                self._zstd_backend("cli"),
+                patch("subprocess.Popen", wraps=subprocess.Popen) as popen,
+                patch("ai_usage_widget.mswusage_codex.Timer", wraps=threading.Timer) as timer,
             ):
                 diagnostics = {}
-                lines = read_local_codex_jsonl_lines(root, modified_since=cutoff, diagnostics=diagnostics)
+                lines = list(read_local_codex_jsonl_lines(root, modified_since=cutoff, diagnostics=diagnostics))
 
-        run.assert_called_once()
-        self.assertEqual(run.call_args.args[0], ["zstd", "-dc", "--", str(recent)])
-        self.assertGreater(run.call_args.kwargs["timeout"], 0)
+        popen.assert_called_once_with(
+            ["zstd", "-dc", "--", str(recent)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        self.assertEqual(timer.call_args.args[0], 10)
         self.assertEqual(lines[-1], event)
         self.assertEqual(diagnostics, {"files_scanned": 1, "read_errors": 0})
 
-    def test_decompression_failures_are_counted_and_other_files_are_read(self) -> None:
+    def test_missing_zstd_command_is_counted_and_other_files_are_read(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             sessions = root / "sessions"
             sessions.mkdir()
-            (sessions / "rollout-a.jsonl.zst").write_bytes(b"invalid zstd stream")
-            (sessions / "rollout-b.jsonl").write_text(
-                _token_event("2026-07-16T01:00:00Z", last_total=11, cumulative_total=11),
-                encoding="utf-8",
-            )
-            errors = (
-                FileNotFoundError("zstd"),
-                subprocess.TimeoutExpired("zstd", 1),
-                subprocess.CalledProcessError(1, "zstd"),
-            )
-            for error in errors:
-                with self.subTest(error=type(error).__name__):
-                    with patch.dict(sys.modules, {"compression": None}), patch("subprocess.run", side_effect=error):
+            (sessions / "rollout-a.jsonl.zst").touch()
+            good = _token_event("2026-07-16T01:00:00Z", last_total=11, cumulative_total=11)
+            (sessions / "rollout-b.jsonl").write_text(good, encoding="utf-8")
+            with (
+                patch.dict(sys.modules, {"compression": None}),
+                patch("subprocess.Popen", side_effect=FileNotFoundError("zstd")),
+            ):
+                diagnostics = {}
+                lines = list(read_local_codex_jsonl_lines(root, diagnostics=diagnostics))
+
+        self.assertEqual(lines, ['{"type":"mswusage_file_boundary"}', good])
+        report = build_report(lines, timezone="UTC", read_diagnostics=diagnostics)
+        self.assertEqual(report["daily"][0]["total_tokens"], 11)
+        self.assertEqual(diagnostics, {"files_scanned": 2, "read_errors": 1})
+        self.assertFalse(report["collector"]["scan_complete"])
+
+    def test_corrupt_compressed_logs_contribute_no_lines_on_either_backend(self) -> None:
+        event = _token_event("2026-07-16T01:00:00Z", last_total=99, cumulative_total=99)
+        prefix = event.encode() + b"\n" + b"ordinary text\n" * 8192
+        frame = self._compress(prefix)
+        bad_logs = {
+            "invalid": b"invalid zstd stream",
+            "truncated": frame + self._compress(b"second frame")[:-1],
+            "utf8": self._compress(prefix + b"\xff\n"),
+        }
+        good = _token_event("2026-07-16T02:00:00Z", last_total=11, cumulative_total=11)
+        for backend in ("stdlib", "cli"):
+            for failure, data in bad_logs.items():
+                with self.subTest(backend=backend, failure=failure), self._zstd_backend(backend):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        root = Path(tmp)
+                        sessions = root / "sessions"
+                        sessions.mkdir()
+                        (sessions / "a-bad.jsonl.zst").write_bytes(data)
+                        (sessions / "b-good.jsonl").write_text(good, encoding="utf-8")
                         diagnostics = {}
-                        lines = read_local_codex_jsonl_lines(root, diagnostics=diagnostics)
+                        lines = list(read_local_codex_jsonl_lines(root, diagnostics=diagnostics))
+
+                    self.assertEqual(lines, ['{"type":"mswusage_file_boundary"}', good])
+                    self.assertEqual(diagnostics, {"files_scanned": 2, "read_errors": 1})
                     report = build_report(lines, timezone="UTC", read_diagnostics=diagnostics)
                     self.assertEqual(report["daily"][0]["total_tokens"], 11)
-                    self.assertEqual(diagnostics, {"files_scanned": 2, "read_errors": 1})
                     self.assertFalse(report["collector"]["scan_complete"])
 
-    def test_invalid_zstd_stream_is_a_read_error(self) -> None:
+    def test_compressed_logs_split_only_on_cr_and_lf_on_either_backend(self) -> None:
+        rows = [
+            json.dumps({"type": "session_meta", "payload": {"id": f"first\u2028second\u0085{i}"}},
+                       ensure_ascii=False)
+            for i in range(4)
+        ]
+        data = self._compress(rows[0] + "\n" + rows[1] + "\r\n" + rows[2] + "\r" + rows[3])
+        for backend in ("stdlib", "cli"):
+            with self.subTest(backend=backend), self._zstd_backend(backend), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                sessions = root / "sessions"
+                sessions.mkdir()
+                (sessions / "archive.jsonl.zst").write_bytes(data)
+                diagnostics = {}
+                lines = list(read_local_codex_jsonl_lines(root, diagnostics=diagnostics))
+                self.assertEqual(lines, ['{"type":"mswusage_file_boundary"}', *rows])
+                self.assertEqual(diagnostics, {"files_scanned": 1, "read_errors": 0})
+
+    def test_highly_compressed_log_has_small_peak_memory_on_either_backend(self) -> None:
+        event = _token_event("2026-07-16T01:00:00Z", last_total=11, cumulative_total=11)
+        noise = b'{"text":"' + b"x" * 4096 + b'"}\n'
+        raw_size = len(noise) * 8192
+        data = self._compress(noise * 8192 + event.encode())
+        self.assertLess(len(data), raw_size // 100)
+        for backend in ("stdlib", "cli"):
+            with self.subTest(backend=backend), self._zstd_backend(backend), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                sessions = root / "sessions"
+                sessions.mkdir()
+                (sessions / "archive.jsonl.zst").write_bytes(data)
+                diagnostics = {}
+                tracemalloc.start()
+                try:
+                    lines = list(read_local_codex_jsonl_lines(root, diagnostics=diagnostics))
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+
+                self.assertEqual(lines, ['{"type":"mswusage_file_boundary"}', event])
+                self.assertEqual(diagnostics, {"files_scanned": 1, "read_errors": 0})
+                self.assertLess(peak, raw_size // 16, f"{backend} peak = {peak:,} bytes")
+
+    def test_cli_stalled_after_output_is_killed_and_reaped_on_timeout(self) -> None:
+        event = _token_event("2026-07-16T01:00:00Z", last_total=99, cumulative_total=99)
+        popen = subprocess.Popen
+        start_timer = threading.Timer
+        processes = []
+        timers = []
+
+        def start_process(command, **kwargs):
+            code = (
+                "import sys, time; print(sys.argv[1]); "
+                "print('ordinary text\\n' * 8192, flush=True); time.sleep(3)"
+            )
+            process = popen([sys.executable, "-c", code, event], **kwargs)
+            processes.append(process)
+            return process
+
+        def short_timer(interval, callback):
+            self.assertEqual(interval, 10)
+            timer = start_timer(1, callback)
+            timers.append(timer)
+            return timer
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             sessions = root / "sessions"
             sessions.mkdir()
-            (sessions / "rollout-broken.jsonl.zst").write_bytes(b"invalid zstd stream")
+            (sessions / "a-stalled.jsonl.zst").touch()
+            good = _token_event("2026-07-16T02:00:00Z", last_total=11, cumulative_total=11)
+            (sessions / "b-good.jsonl").write_text(good, encoding="utf-8")
             diagnostics = {}
-            lines = read_local_codex_jsonl_lines(root, diagnostics=diagnostics)
+            with (
+                patch.dict(sys.modules, {"compression": None}),
+                patch("subprocess.Popen", side_effect=start_process),
+                patch("ai_usage_widget.mswusage_codex.Timer", side_effect=short_timer),
+            ):
+                lines = list(read_local_codex_jsonl_lines(root, diagnostics=diagnostics))
 
-        self.assertEqual(lines, [])
-        self.assertEqual(diagnostics, {"files_scanned": 1, "read_errors": 1})
+        self.assertEqual(len(processes), 1)
+        self.assertLess(processes[0].returncode, 0)
+        self.assertTrue(processes[0].stdout.closed)
+        self.assertEqual(len(timers), 1)
+        self.assertFalse(timers[0].is_alive())
+        self.assertEqual(lines, ['{"type":"mswusage_file_boundary"}', good])
+        self.assertEqual(diagnostics, {"files_scanned": 2, "read_errors": 1})
 
     def test_stdlib_decompression_error_is_reported_without_cli_fallback(self) -> None:
         class ZstdError(Exception):
             pass
 
-        decompress = Mock(side_effect=ZstdError("corrupt frame"))
-        zstd = SimpleNamespace(decompress=decompress, ZstdError=ZstdError)
+        class CorruptStream(io.StringIO):
+            def __next__(self):
+                raise ZstdError("corrupt frame")
+
+        open_zstd = Mock(return_value=CorruptStream())
+        zstd = SimpleNamespace(open=open_zstd, ZstdError=ZstdError)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             sessions = root / "sessions"
             sessions.mkdir()
-            (sessions / "rollout-broken.jsonl.zst").write_bytes(b"corrupt")
+            path = sessions / "rollout-broken.jsonl.zst"
+            path.write_bytes(b"corrupt")
             diagnostics = {}
-            with patch.dict(sys.modules, {"compression": SimpleNamespace(zstd=zstd)}), patch("subprocess.run") as run:
-                lines = read_local_codex_jsonl_lines(root, diagnostics=diagnostics)
+            with patch.dict(sys.modules, {"compression": SimpleNamespace(zstd=zstd)}), patch("subprocess.Popen") as popen:
+                lines = list(read_local_codex_jsonl_lines(root, diagnostics=diagnostics))
 
-        decompress.assert_called_once_with(b"corrupt")
-        run.assert_not_called()
+        open_zstd.assert_called_once_with(path, "rt", encoding="utf-8")
+        popen.assert_not_called()
         self.assertEqual(lines, [])
         self.assertEqual(diagnostics, {"files_scanned": 1, "read_errors": 1})
 
-    def _compress(self, value: str) -> bytes:
+    def _zstd_backend(self, backend: str):
+        if backend == "cli":
+            if shutil.which("zstd") is None:
+                self.skipTest("zstd command is unavailable")
+            return patch.dict(sys.modules, {"compression": None})
+        try:
+            from compression import zstd
+        except ImportError:
+            self.skipTest("compression.zstd is unavailable")
+        return nullcontext()
+
+    def _compress(self, value: str | bytes) -> bytes:
+        data = value.encode() if isinstance(value, str) else value
         try:
             from compression import zstd
         except ImportError:
             if shutil.which("zstd") is None:
                 self.skipTest("Neither compression.zstd nor zstd is available")
             return subprocess.run(
-                ["zstd", "-c"], input=value.encode(), capture_output=True, check=True, timeout=10,
+                ["zstd", "-c"], input=data, capture_output=True, check=True, timeout=10,
             ).stdout
-        return zstd.compress(value.encode())
+        return zstd.compress(data)
 
     def test_build_report_buckets_token_count_events_by_local_hour(self) -> None:
         lines = (FIXTURES / "codex_token_count_sample.jsonl").read_text(encoding="utf-8").splitlines()
@@ -488,7 +606,7 @@ class TestMSWusageCodex(unittest.TestCase):
             )
 
             with patch("pathlib.Path.home", return_value=home):
-                lines = read_local_codex_jsonl_lines()
+                lines = list(read_local_codex_jsonl_lines())
 
         report = build_report(
             lines,

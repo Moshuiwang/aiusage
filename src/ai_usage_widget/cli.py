@@ -226,9 +226,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     mswusage_codex_parser.add_argument("--json", action="store_true", help="Print the report as JSON")
     mswusage_codex_parser.add_argument("--timezone", default="Asia/Shanghai")
-    mswusage_codex_parser.add_argument("--mode", choices=["incremental", "full-rescan"], default="full-rescan")
-    mswusage_codex_parser.add_argument("--lookback-hours", type=float, default=48.0)
-    mswusage_codex_parser.add_argument("--coverage-start", default=None)
+    _add_usage_ledger_scan_args(mswusage_codex_parser)
     mswusage_codex_parser.add_argument("--codex-home", type=Path, help="Read sessions from this Codex home")
     mswusage_codex_parser.add_argument("--no-include-archived", action="store_true", help="Skip archived Codex sessions")
 
@@ -238,9 +236,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     mswusage_claude_parser.add_argument("--json", action="store_true", help="Print the report as JSON")
     mswusage_claude_parser.add_argument("--timezone", default="Asia/Shanghai")
-    mswusage_claude_parser.add_argument("--mode", choices=["incremental", "full-rescan"], default="full-rescan")
-    mswusage_claude_parser.add_argument("--lookback-hours", type=float, default=48.0)
-    mswusage_claude_parser.add_argument("--coverage-start", default=None)
+    _add_usage_ledger_scan_args(mswusage_claude_parser)
 
     mswusage_antigravity_parser = subparsers.add_parser(
         "mswusage-antigravity",
@@ -248,9 +244,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     mswusage_antigravity_parser.add_argument("--json", action="store_true", help="Print the report as JSON")
     mswusage_antigravity_parser.add_argument("--timezone", default="Asia/Shanghai")
-    mswusage_antigravity_parser.add_argument("--mode", choices=["incremental", "full-rescan"], default="full-rescan")
-    mswusage_antigravity_parser.add_argument("--lookback-hours", type=float, default=48.0)
-    mswusage_antigravity_parser.add_argument("--coverage-start", default=None)
+    _add_usage_ledger_scan_args(mswusage_antigravity_parser)
 
     upgrade.register_parser(subparsers)
     device_enrollment.register_parser(subparsers)
@@ -528,7 +522,8 @@ def _run_install_limits_scheduler(args) -> int:
 def _run_mswusage_codex(args) -> int:
         try:
             now = datetime.now(dt_timezone.utc).astimezone()
-            since = _usage_ledger_since(args.mode, args.lookback_hours, now)
+            mode = _usage_ledger_mode(args.mode, args.coverage_start)
+            since = _usage_ledger_since(mode, args.lookback_hours, now)
             read_diagnostics: dict[str, int] = {}
             lines = read_local_codex_jsonl_lines(
                 root=args.codex_home.expanduser() if args.codex_home is not None else None,
@@ -541,7 +536,7 @@ def _run_mswusage_codex(args) -> int:
                 timezone=args.timezone,
                 now=now,
                 since=since,
-                mode=args.mode,
+                mode=mode,
                 lookback_hours=args.lookback_hours,
                 read_diagnostics=read_diagnostics,
                 coverage_start=_optional_datetime(args.coverage_start),
@@ -555,7 +550,8 @@ def _run_mswusage_codex(args) -> int:
 def _run_mswusage_claude(args) -> int:
         try:
             now = datetime.now(dt_timezone.utc).astimezone()
-            since = _usage_ledger_since(args.mode, args.lookback_hours, now)
+            mode = _usage_ledger_mode(args.mode, args.coverage_start)
+            since = _usage_ledger_since(mode, args.lookback_hours, now)
             read_diagnostics: dict[str, int] = {}
             lines = read_local_claude_jsonl_lines(modified_since=since, diagnostics=read_diagnostics)
             report = build_mswusage_claude_report(
@@ -563,7 +559,7 @@ def _run_mswusage_claude(args) -> int:
                 timezone=args.timezone,
                 now=now,
                 since=since,
-                mode=args.mode,
+                mode=mode,
                 lookback_hours=args.lookback_hours,
                 read_diagnostics=read_diagnostics,
                 coverage_start=_optional_datetime(args.coverage_start),
@@ -578,7 +574,8 @@ def _run_mswusage_claude(args) -> int:
 def _run_mswusage_antigravity(args) -> int:
     try:
         now = datetime.now(dt_timezone.utc).astimezone()
-        since = _usage_ledger_since(args.mode, args.lookback_hours, now)
+        mode = _usage_ledger_mode(args.mode, args.coverage_start)
+        since = _usage_ledger_since(mode, args.lookback_hours, now)
         read_diagnostics: dict[str, int] = {}
         events = read_local_antigravity_events(modified_since=since, diagnostics=read_diagnostics)
         report = build_mswusage_antigravity_report(
@@ -586,7 +583,7 @@ def _run_mswusage_antigravity(args) -> int:
             timezone=args.timezone,
             now=now,
             since=since,
-            mode=args.mode,
+            mode=mode,
             lookback_hours=args.lookback_hours,
             read_diagnostics=read_diagnostics,
             coverage_start=_optional_datetime(args.coverage_start),
@@ -690,6 +687,21 @@ def _collector_release_plan_from_args(args) -> ReleasePlan:
         device_config=device_config,
         timer_scope=args.timer_scope,
     )
+
+
+def _add_usage_ledger_scan_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--mode",
+        choices=["incremental", "full-rescan"],
+        help="Scan the last 48 hours by default. Use --mode full-rescan for all history. "
+             "Without --mode, --coverage-start selects full-rescan.",
+    )
+    parser.add_argument("--lookback-hours", type=float, default=48.0)
+    parser.add_argument("--coverage-start", default=None)
+
+
+def _usage_ledger_mode(mode: str | None, coverage_start: str | None) -> str:
+    return mode or ("full-rescan" if coverage_start is not None else "incremental")
 
 
 def _usage_ledger_since(mode: str, lookback_hours: float, now: datetime) -> datetime | None:

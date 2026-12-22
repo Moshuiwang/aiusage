@@ -52,6 +52,7 @@ class CollectorUnitSpec:
     randomized_delay: str = "2min"
     timeout_seconds: int = 120
     description: str = ""
+    memory_max: str = "512M"
 
     @property
     def unit_basename(self) -> str:
@@ -132,6 +133,13 @@ def render_calendar_drop_in(spec: CollectorUnitSpec) -> str:
 
 def render_service_unit(spec: CollectorUnitSpec) -> str:
     exec_start = " ".join(spec.exec_argv())
+    memory_settings = ""
+    if spec.memory_max:
+        memory_settings = (
+            "# Cap collector memory so log scans cannot exhaust the host.\n"
+            f"MemoryMax={spec.memory_max}\n"
+            "MemorySwapMax=0\n"
+        )
     return (
         "[Unit]\n"
         f"Description={spec.service_description}\n"
@@ -145,6 +153,7 @@ def render_service_unit(spec: CollectorUnitSpec) -> str:
         f"EnvironmentFile={spec.env_file}\n"
         f"ExecStart={exec_start}\n"
         f"TimeoutStartSec={spec.timeout_seconds}\n"
+        f"{memory_settings}"
         "\n"
         "[Install]\n"
         "WantedBy=default.target\n"
