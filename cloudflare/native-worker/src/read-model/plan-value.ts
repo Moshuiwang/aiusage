@@ -1,4 +1,5 @@
 import { estimate } from "./api-value";
+import { cacheCreation1hTokensSql } from "./db";
 
 type Provider = "codex" | "claude" | "google";
 type ValueDay = { day: string; nano: number; tokens: number; priced: number };
@@ -11,6 +12,7 @@ type PlanUsageRow = {
   provider: Provider; id: string; plan: string; first_seen: string; last_seen: string;
   first_day: string; last_day: string; day: string | null; price_day: string | null; model_name: string | null;
   input_tokens: number; output_tokens: number; cache_creation_tokens: number; cache_read_tokens: number; total_tokens: number;
+  cache_creation_1h_tokens: number;
 };
 
 function providerColumn(column: string): string {
@@ -97,20 +99,22 @@ const QUERY = `
   ), totals AS (
     SELECT provider, id, plan, day, NULL AS price_day, NULL AS model_name,
            0 AS input_tokens, 0 AS output_tokens, 0 AS cache_creation_tokens, 0 AS cache_read_tokens,
-           SUM(total_tokens) AS total_tokens
+           SUM(total_tokens) AS total_tokens, 0 AS cache_creation_1h_tokens
     FROM facts
     GROUP BY provider, id, plan, day
   ), models AS (
     SELECT f.provider, f.id, f.plan, f.day, f.price_day, m.model AS model_name,
            m.input_tokens, m.output_tokens, m.cache_creation_tokens, m.cache_read_tokens,
            m.total_tokens, f.total_tokens AS fact_tokens,
+           ${cacheCreation1hTokensSql("m")} AS cache_creation_1h_tokens,
            SUM(MAX(m.total_tokens, 0)) OVER (PARTITION BY f.fact_id) AS model_tokens
     FROM facts f
     JOIN usage_hourly_models m ON m.fact_id = f.fact_id
   ), daily_models AS (
     SELECT provider, id, plan, day, price_day, model_name, SUM(input_tokens) AS input_tokens,
            SUM(output_tokens) AS output_tokens, SUM(cache_creation_tokens) AS cache_creation_tokens,
-           SUM(cache_read_tokens) AS cache_read_tokens, SUM(total_tokens) AS total_tokens
+           SUM(cache_read_tokens) AS cache_read_tokens, SUM(total_tokens) AS total_tokens,
+           SUM(cache_creation_1h_tokens) AS cache_creation_1h_tokens
     FROM models
     WHERE model_tokens <= fact_tokens AND total_tokens > 0
       AND MIN(input_tokens, output_tokens, cache_creation_tokens, cache_read_tokens) >= 0
@@ -127,7 +131,7 @@ const QUERY = `
          date(p.first_seen, CASE WHEN p.provider = 'google' THEN '+8 hours' ELSE '+0 hours' END) AS first_day,
          date(p.last_seen, CASE WHEN p.provider = 'google' THEN '+8 hours' ELSE '+0 hours' END) AS last_day,
          u.day, u.price_day, u.model_name, u.input_tokens, u.output_tokens, u.cache_creation_tokens,
-         u.cache_read_tokens, u.total_tokens
+         u.cache_read_tokens, u.total_tokens, u.cache_creation_1h_tokens
   FROM catalog p LEFT JOIN usage u ON u.provider = p.provider AND u.id = p.id AND u.plan = p.plan
   ORDER BY p.provider, p.id, p.plan, u.day
 `;

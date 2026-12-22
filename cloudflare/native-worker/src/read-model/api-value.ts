@@ -1,9 +1,9 @@
 import { itemKey, type ModelRow, type ProviderUsageTotals } from "./shared";
 
-// USD per million tokens: standard text, short context, shortest cache write.
+// USD per million tokens: standard text, short context, with a separate Claude 1h cache write rate.
 // Reviewed 2026-12-13. Earlier usage at a reference rate is flagged, never historical billing.
 // https://developers.openai.com/api/docs/pricing and /api/docs/models/<model>
-// https://platform.claude.com/docs/en/about-claude/pricing
+// Claude 1h multiplier reviewed 2026-12-22: https://platform.claude.com/docs/en/about-claude/pricing
 // https://ai.google.dev/gemini-api/docs/pricing
 type Rate = [input: number, output: number, write: number | null, read: number];
 const rates = new Map<string, Rate>([
@@ -68,6 +68,12 @@ const aliases = new Map<string, string>([
   ["claude-haiku-4-5-20251001", "claude-haiku-4-5"],
 ]);
 const reviewed = "2026-12-13";
+const claudeCacheWrite1h = {
+  source_field: "cache_creation_1h_tokens",
+  model_prefix: "claude-",
+  input_multiplier: 2,
+  missing: "price_as_5m",
+} as const;
 const changes = new Map<string, [string, Rate][]>([
   ["gemini-3.8-flash", [["2027-01-01", [1.5, 7.5, null, .15]]]],
   ["gemini-3.6-flash", [["2027-01-01", [1.5, 7.5, null, .15]]]],
@@ -79,7 +85,8 @@ export function pricingSnapshot() {
   return {
     schema_version: 1, reviewed, currency: "USD", denominator: 1_000_000,
     fields: ["input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens"],
-    tier: "standard_short_context_shortest_write",
+    tier: "standard_short_context",
+    cache_write_1h: claudeCacheWrite1h,
     rates: Object.fromEntries(rates), changes_utc: Object.fromEntries(changes),
     aliases: Object.fromEntries(aliases),
     claude_effort_suffixes: ["low", "medium", "high", "max"],
@@ -87,16 +94,20 @@ export function pricingSnapshot() {
 }
 
 export function estimate(row: Pick<ModelRow, "model_name" | "date" | "priceDay" | "input_tokens"
-  | "output_tokens" | "cache_creation_tokens" | "cache_read_tokens" | "total_tokens">): number | null {
+  | "output_tokens" | "cache_creation_tokens" | "cache_creation_1h_tokens" | "cache_read_tokens" | "total_tokens">): number | null {
   const raw = row.model_name.toLowerCase();
-  const base = raw.startsWith("claude-") ? raw.replace(/-(low|medium|high|max)$/, "") : raw;
+  const base = raw.startsWith(claudeCacheWrite1h.model_prefix) ? raw.replace(/-(low|medium|high|max)$/, "") : raw;
   const id = aliases.get(base) ?? base;
   let rate = rates.get(id);
   for (const [day, next] of changes.get(id) ?? []) if ((row.priceDay ?? row.date) >= day) rate = next;
   const counts = [row.input_tokens, row.output_tokens, row.cache_creation_tokens, row.cache_read_tokens];
   if (!rate || counts.some(n => !Number.isSafeInteger(n) || n < 0)
       || counts.reduce((sum, n) => sum + n, 0) !== row.total_tokens) return null;
-  let nano = 0;
+  const reported1h = row[claudeCacheWrite1h.source_field] ?? 0;
+  const writes1h = id.startsWith(claudeCacheWrite1h.model_prefix)
+    && Number.isSafeInteger(reported1h) && reported1h >= 0 && reported1h <= row.cache_creation_tokens ? reported1h : 0;
+  counts[2] -= writes1h;
+  let nano = writes1h * Math.round(rate[0] * claudeCacheWrite1h.input_multiplier * 1000);
   for (const [i, n] of counts.entries()) {
     const price = rate[i];
     if (price === null && n > 0) return null;

@@ -48,6 +48,8 @@ Web、iPhone、Watch 和 macOS 菜单栏都通过 Cloudflare Worker API 读取�
 | `account_observations` | 来源 → 账户指纹的观测时间段（用量侧与额度侧共用，#181/#287）。 | `(source_id, provider, account_fingerprint)` |
 | `account_profiles` | 账户展示名与套餐时间段；同账户出现第二个套餐即套餐变化（#287）。 | `(provider, account_fingerprint, plan)` |
 
+Claude 的 1 小时缓存写入量 `cache_creation_1h_tokens` 存在 `usage_hourly_models.metadata_json`，缺失时全部缓存写入按 5 分钟价估值。
+
 SQLite 写入必须启用 WAL 和 `busy_timeout=5000`，这一点已经在两个写入入口中执行。
 
 生产 D1 中最影响用户体验的是 `usage_hourly_facts`：本机每次上报的是最近窗口内

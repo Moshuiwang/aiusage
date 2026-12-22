@@ -79,7 +79,7 @@
       "collection_window": "daily",
       "collector_release": {
         "build_sha": "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
-        "collector_version": "0.5.4",
+        "collector_version": "0.5.5",
         "config_schema_version": 1,
         "last_upgrade": {
           "finished_at": "2026-06-05T08:59:00+08:00",
@@ -364,6 +364,18 @@
               "mode": "incremental"
             }
           },
+          "model_breakdowns": [
+            {
+              "cache_creation_1h_tokens": 35,
+              "cache_creation_tokens": 90,
+              "cache_read_tokens": 4000,
+              "input_tokens": 1000,
+              "model": "claude-sonnet-4-6",
+              "output_tokens": 300,
+              "reasoning_output_tokens": 0,
+              "total_tokens": 5390
+            }
+          ],
           "provenance": "mswusage_claude_assistant_usage",
           "sensitive_payload": false,
           "session_count": 3,
@@ -475,7 +487,7 @@
       "collection_status": "missing_tool",
       "collection_window": "daily",
       "collector_release": {
-        "collector_version": "0.5.4",
+        "collector_version": "0.5.5",
         "config_schema_version": 1,
         "last_upgrade": {
           "status": "never"
@@ -507,7 +519,7 @@
       "collection_status": "ok",
       "collection_window": "daily",
       "collector_release": {
-        "collector_version": "0.5.4",
+        "collector_version": "0.5.5",
         "config_schema_version": 1,
         "last_upgrade": {
           "status": "never"
@@ -743,6 +755,18 @@
               "mode": "incremental"
             }
           },
+          "model_breakdowns": [
+            {
+              "cache_creation_1h_tokens": 35,
+              "cache_creation_tokens": 90,
+              "cache_read_tokens": 4000,
+              "input_tokens": 1000,
+              "model": "claude-sonnet-4-6",
+              "output_tokens": 300,
+              "reasoning_output_tokens": 0,
+              "total_tokens": 5390
+            }
+          ],
           "provenance": "mswusage_claude_assistant_usage",
           "sensitive_payload": false,
           "session_count": 3,

@@ -240,6 +240,11 @@ def _normalize_usage(usage: dict[str, Any]) -> dict[str, int]:
     cache_creation = _to_non_negative_int(
         usage.get("cache_creation_input_tokens", usage.get("cache_creation_tokens"))
     )
+    cache_details = usage.get("cache_creation")
+    cache_creation_1h = (
+        min(cache_creation, _to_non_negative_int(cache_details.get("ephemeral_1h_input_tokens")))
+        if isinstance(cache_details, dict) else 0
+    )
     cache_read = _to_non_negative_int(usage.get("cache_read_input_tokens", usage.get("cache_read_tokens")))
     reasoning = _to_non_negative_int(usage.get("reasoning_output_tokens"))
     total = input_tokens + output_tokens + cache_creation + cache_read
@@ -247,6 +252,7 @@ def _normalize_usage(usage: dict[str, Any]) -> dict[str, int]:
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "cache_creation_tokens": cache_creation,
+        "cache_creation_1h_tokens": cache_creation_1h,
         "cache_read_tokens": cache_read,
         "reasoning_output_tokens": reasoning,
         "total_tokens": total,
@@ -262,6 +268,9 @@ def _new_bucket(base: dict) -> dict:
 
 def _add_usage(bucket: dict, event: dict) -> None:
     add_model_usage(bucket, event, TOKEN_FIELDS)
+    if event["cache_creation_1h_tokens"]:
+        model = bucket["_model_usage"][event["model"]]
+        model["cache_creation_1h_tokens"] = model.get("cache_creation_1h_tokens", 0) + event["cache_creation_1h_tokens"]
     for field in TOKEN_FIELDS:
         bucket[field] += int(event.get(field) or 0)
     bucket["event_count"] += 1

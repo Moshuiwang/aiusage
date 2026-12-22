@@ -275,6 +275,16 @@ function factCostsByItem(rows: Record<string, unknown>[], timezone: string): Map
   return totals;
 }
 
+export function cacheCreation1hTokensSql(alias: string): string {
+  const metadata = `${alias}.metadata_json`;
+  const path = "'$.cache_creation_1h_tokens'";
+  return `CASE WHEN json_valid(${metadata}) THEN
+    CASE json_type(${metadata}, ${path}) WHEN 'integer' THEN
+      MAX(0, MIN(${alias}.cache_creation_tokens, json_extract(${metadata}, ${path})))
+    ELSE 0 END
+  ELSE 0 END`;
+}
+
 async function fetchHourlyModelRows(
   db: D1Database,
   startDate: string | null,
@@ -296,7 +306,8 @@ async function fetchHourlyModelRows(
       SELECT f.source_id, f.window_start, f.agent, f.machine_id, f.ai_provider,
              COALESCE(m.machine_name, f.machine_id) AS machine_name, f.os_user,
              hm.model AS model_name, hm.input_tokens, hm.output_tokens,
-             hm.cache_creation_tokens, hm.cache_read_tokens, hm.total_tokens, hm.total_cost AS cost
+             hm.cache_creation_tokens, hm.cache_read_tokens, hm.total_tokens, hm.total_cost AS cost,
+             ${cacheCreation1hTokensSql("hm")} AS cache_creation_1h_tokens
       FROM usage_hourly_models hm
       JOIN usage_hourly_facts f ON f.fact_id = hm.fact_id
       LEFT JOIN machines m ON m.machine_id = f.machine_id
@@ -326,6 +337,7 @@ async function fetchHourlyModelRows(
       input_tokens: 0,
       output_tokens: 0,
       cache_creation_tokens: 0,
+      cache_creation_1h_tokens: 0,
       cache_read_tokens: 0,
       total_tokens: 0,
       cost: null,
@@ -333,6 +345,7 @@ async function fetchHourlyModelRows(
     current.input_tokens += int(row.input_tokens);
     current.output_tokens += int(row.output_tokens);
     current.cache_creation_tokens += int(row.cache_creation_tokens);
+    current.cache_creation_1h_tokens = (current.cache_creation_1h_tokens ?? 0) + int(row.cache_creation_1h_tokens);
     current.cache_read_tokens += int(row.cache_read_tokens);
     current.total_tokens += int(row.total_tokens);
     if (row.cost !== null && row.cost !== undefined) {
