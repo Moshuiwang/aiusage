@@ -100,6 +100,24 @@ class SystemdServiceTemplateTests(unittest.TestCase):
         )
         self.assertIn("Type=oneshot\n", service)
 
+    def test_service_caps_memory_and_disables_swap(self) -> None:
+        default = deploy_units.render_service_unit(_sample_spec())
+        self.assertRegex(default, r"TimeoutStartSec=120\n# [^\n]+\nMemoryMax=512M\nMemorySwapMax=0\n")
+
+        custom = deploy_units.render_service_unit(deploy_units.CollectorUnitSpec(
+            source_id="linux-test", memory_max="768M",
+        ))
+        self.assertIn("\nMemoryMax=768M\nMemorySwapMax=0\n", custom)
+
+    def test_service_omits_memory_settings_when_memory_max_is_empty(self) -> None:
+        spec = deploy_units.CollectorUnitSpec(source_id="linux-test", memory_max="")
+
+        service = deploy_units.render_service_unit(spec)
+
+        self.assertIn("TimeoutStartSec=120\n\n[Install]\n", service)
+        self.assertNotIn("MemoryMax=", service)
+        self.assertNotIn("MemorySwapMax=", service)
+
     def test_unit_names_derive_from_source_id_and_pair_by_basename(self) -> None:
         spec = _sample_spec()
 

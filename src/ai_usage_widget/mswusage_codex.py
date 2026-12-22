@@ -4,9 +4,13 @@ import hashlib
 import json
 import re
 import subprocess
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone as dt_timezone
+from io import TextIOWrapper
 from pathlib import Path
+from threading import Timer
+from typing import TextIO
 
 from .timezones import get_timezone
 from .usage_models import add_model_usage, finalize_model_usage, model_name
@@ -115,14 +119,14 @@ def read_local_codex_jsonl_lines(
     include_archived: bool = True,
     modified_since: datetime | None = None,
     diagnostics: dict | None = None,
-) -> list[str]:
+) -> Iterator[str]:
     codex_home = Path(root) if root is not None else Path.home() / ".codex"
     codex_roots = [codex_home / "sessions"]
     if include_archived:
         codex_roots.append(codex_home / "archived_sessions")
     cutoff = modified_since.timestamp() if modified_since is not None else None
 
-    lines: list[str] = []
+    markers = ("token_count", "session_meta", "turn_context", "mswusage_file_boundary")
     files_scanned = 0
     read_errors = 0
     roots_found = 0
@@ -144,36 +148,74 @@ def read_local_codex_jsonl_lines(
                 if cutoff is not None and path.stat().st_mtime < cutoff:
                     continue
                 files_scanned += 1
-                content = _read_zstd_text(path) if compressed else path.read_text(encoding="utf-8")
-                lines.append(json.dumps({"type": "mswusage_file_boundary"}, separators=(",", ":")))
-                lines.extend(content.splitlines())
+                opener = _open_zstd_text(path) if compressed else path.open(encoding="utf-8")
+                with opener as stream:
+                    # JSON can spell the ASCII markers with Unicode escapes.
+                    file_lines = [
+                        line.removesuffix("\n") for line in stream
+                        if r"\u00" in line or any(marker in line for marker in markers)
+                    ]
                 if not compressed:
                     plain_files_read.add(path)
             except (OSError, UnicodeDecodeError, subprocess.SubprocessError):
                 read_errors += 1
+                continue
+            # Publish the boundary and lines only after the whole file was read.
+            yield '{"type":"mswusage_file_boundary"}'
+            yield from file_lines
+            del file_lines
     if roots_found == 0:
         read_errors += 1
     if diagnostics is not None:
         diagnostics.update({"files_scanned": files_scanned, "read_errors": read_errors})
-    return lines
 
 
-def _read_zstd_text(path: Path) -> str:
+@contextmanager
+def _open_zstd_text(path: Path) -> Iterator[TextIO]:
     try:
         from compression import zstd
     except ImportError:
-        result = subprocess.run(
-            ["zstd", "-dc", "--", str(path)],
-            capture_output=True,
-            check=True,
-            timeout=10,
-        )
-        return result.stdout.decode("utf-8")
+        zstd = None
 
-    try:
-        return zstd.decompress(path.read_bytes()).decode("utf-8")
-    except zstd.ZstdError as exc:
-        raise OSError("Invalid Codex zstd log") from exc
+    if zstd is not None:
+        try:
+            with zstd.open(path, "rt", encoding="utf-8") as stream:
+                yield stream
+        except (zstd.ZstdError, EOFError) as exc:
+            raise OSError("Invalid Codex zstd log") from exc
+        return
+
+    with subprocess.Popen(
+        ["zstd", "-dc", "--", str(path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    ) as process:
+        timed_out = False
+
+        def kill_on_timeout() -> None:
+            nonlocal timed_out
+            timed_out = True
+            process.kill()
+
+        try:
+            timer = Timer(10, kill_on_timeout)
+            timer.start()
+            try:
+                with TextIOWrapper(process.stdout, encoding="utf-8") as stream:
+                    yield stream
+                returncode = process.wait()
+            finally:
+                timer.cancel()
+                timer.join()
+        finally:
+            if process.returncode is None:
+                process.kill()
+                process.wait()
+
+        if timed_out:
+            raise OSError("Timed out reading Codex zstd log")
+        if returncode != 0:
+            raise OSError(f"zstd exited with status {returncode}")
 
 
 def _parse_events(jsonl_lines: Iterable[str], tz, *, since: datetime | None = None) -> tuple[list[dict], dict, dict]:

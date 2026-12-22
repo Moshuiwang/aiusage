@@ -269,6 +269,7 @@ def rollback_release(
     if not isinstance(spec_fields, dict):
         raise ReleaseError(f"previous release 的 {MANIFEST_NAME} 缺少 unit_spec，无法回滚")
 
+    spec_fields = {"memory_max": "", **spec_fields}
     try:
         spec = CollectorUnitSpec(**spec_fields)
     except TypeError as exc:

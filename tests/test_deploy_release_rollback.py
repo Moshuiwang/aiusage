@@ -183,6 +183,36 @@ class ReleaseRollbackDrillTests(unittest.TestCase):
         )
         self.assertEqual(os.readlink(self.root / "previous"), "releases/2026.08.02-1")
 
+    def test_rollback_restores_memory_settings_from_manifest(self) -> None:
+        for memory_max in (None, "768M"):
+            with self.subTest(memory_max=memory_max):
+                with tempfile.TemporaryDirectory() as tmp:
+                    self.root = Path(tmp) / "deploy-root"
+                    self.unit_dir = Path(tmp) / "systemd-user"
+                    (self.root / "secrets").mkdir(parents=True)
+                    (self.root / "secrets" / "ingest.env").touch()
+                    self.assertTrue(self._install("0.5.5", "rev1")["success"])
+                    self.assertTrue(self._install("0.5.6", "rev2")["success"])
+                    path = self.root / "previous" / "release.json"
+                    manifest = json.loads(path.read_text(encoding="utf-8"))
+                    if memory_max is None:
+                        del manifest["unit_spec"]["memory_max"]
+                    else:
+                        manifest["unit_spec"]["memory_max"] = memory_max
+                    path.write_text(json.dumps(manifest), encoding="utf-8")
+
+                    result = deploy_release.rollback_release(
+                        self.root, self.unit_dir, command_runner=self._runner
+                    )
+
+                    self.assertTrue(result["success"])
+                    service = self._effective_state()[self._spec().service_name]
+                    if memory_max is None:
+                        self.assertNotIn("MemoryMax=", service)
+                        self.assertNotIn("MemorySwapMax=", service)
+                    else:
+                        self.assertIn("MemoryMax=768M\nMemorySwapMax=0\n", service)
+
     def test_explicit_rollback_does_not_touch_the_user_config(self) -> None:
         self._install("2026.08.01-1", "06fa591")
         self._install("2026.08.02-1", "abc1234", on_calendar="*:0/15")
