@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import { Miniflare } from "miniflare";
@@ -9,10 +10,13 @@ import worker from "../src/index";
 
 describe.sequential("native TS Worker web surface", () => {
   let mf: Miniflare;
+  const queryToken = "test-cloud-summary-reader";
 
   beforeEach(async () => {
     mf = await acquire({
       AIUSAGE_TOKEN: token,
+      AIUSAGE_DEVICE_ADMIN_TOKEN: "test-device-admin-token",
+      AIUSAGE_CLOUD_SUMMARY_TOKEN_SHA256: createHash("sha256").update(queryToken).digest("hex"),
       AIUSAGE_TOKEN_SPECS: "second:second-contract-test-token",
       AIUSAGE_NOW: fixedNow,
       AIUSAGE_BACKEND_MODE: "native_d1_production",
@@ -20,6 +24,20 @@ describe.sequential("native TS Worker web surface", () => {
     const db = await mf.getD1Database("AIUSAGE_DB");
     await seedMinimalUsage(db);
     await seedHealthRows(db);
+  });
+
+  it("limits the cloud query credential to GET on the existing mobile summary", async () => {
+    const headers = { Authorization: `Bearer ${queryToken}` };
+    const mobile = "http://native.test/api/mobile/summary?period=today";
+    expect((await mf.dispatchFetch(mobile, { headers })).status).toBe(200);
+    expect((await mf.dispatchFetch(mobile, { headers, method: "POST" })).status).toBe(401);
+    for (const route of ["/api/summary", "/api/health", "/api/devices"]) {
+      expect((await mf.dispatchFetch(`http://native.test${route}`, { headers })).status).toBe(401);
+    }
+    for (const route of ["/ingest", "/ingest-limits"]) {
+      const response = await mf.dispatchFetch(`http://native.test${route}`, { headers, method: "POST" });
+      expect(response.status).toBe(401);
+    }
   });
 
   // #199：网页看板本身（"/"、"/dashboard"、登录页、静态资源）整体废弃；
