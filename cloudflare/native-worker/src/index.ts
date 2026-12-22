@@ -9,12 +9,13 @@ import { handleIngestWrite, handleLimitsWrite, WriteValidationError } from "./wr
 import { authTokens, isAuthenticated } from "./auth";
 import { AUDIT_RETENTION_DAYS, backendMode, buildHealthResponse, referenceTime } from "./health";
 import { json } from "./http";
-import { deviceRoute, deviceIdentity, ownsPayload, canRead } from "./device-auth";
+import { deviceRoute, deviceIdentity, ownsPayload, canRead, digest } from "./device-auth";
 
 export interface Env {
   AIUSAGE_DB: D1Database;
   AIUSAGE_BACKUPS?: R2Bucket;
   AIUSAGE_TOKEN?: string;
+  AIUSAGE_CLOUD_SUMMARY_TOKEN_SHA256?: string;
   AIUSAGE_DEVICE_ADMIN_TOKEN?: string;
   AIUSAGE_TOKEN_SPECS?: string;
   AIUSAGE_TIMEZONE?: string;
@@ -111,7 +112,13 @@ export default {
       return response;
     }
     if (url.pathname === "/api/summary" || url.pathname === "/api/mobile/summary") {
-      if (!(await canRead(request, env))) {
+      const queryTokenHash = env.AIUSAGE_CLOUD_SUMMARY_TOKEN_SHA256;
+      const queryToken = request.headers.get("Authorization")?.match(/^Bearer ([^\s]{1,256})$/i)?.[1];
+      const cloudSummaryReader = request.method === "GET"
+        && url.pathname === "/api/mobile/summary"
+        && !!queryTokenHash && !!queryToken
+        && (await digest(queryToken)) === queryTokenHash;
+      if (!cloudSummaryReader && !(await canRead(request, env))) {
         return json({ status: "error", error_type: "auth_required", message: "Authentication required" }, await deviceIdentity(request, env) ? 403 : 401);
       }
       const rawOffset = url.searchParams.get("offset");
