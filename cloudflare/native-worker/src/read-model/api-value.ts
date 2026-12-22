@@ -38,10 +38,40 @@ const rates = new Map<string, Rate>([
   ["gemini-4-carbon", [4, 20, null, .2]],
   ["gemini-4-neon", [3, 15, null, .15]],
   ["gemini-3.8-flash", [.75, 3.75, null, .075]],
+  // Checked 2026-12-22 against https://aistudio.google.com/docs/pricing.
+  ["gemini-4-helium", [1.5, 7.5, null, .075]],
+  ["gemini-3.6-flash", [.75, 3.75, null, .075]],
+  ["gemini-3.1-pro-preview", [2, 12, null, .2]],
+  ["gemini-3-flash-preview", [.5, 3, null, .05]],
+  // Standard peak rate; off-peak is half. https://api-docs.deepseek.com/quick_start/pricing
+  ["deepseek-v4-pro", [1.32, 3.96, null, .044]],
+  // No official rate found on 2026-12-22, so these use third-party listings.
+  // https://models.litellm.ai/models/gemini-4-argon and /gemini-3.7-flash
+  ["gemini-4-argon", [2, 10, null, .1]],
+  ["gemini-3.7-flash", [.75, 3.75, null, .075]],
+  // https://www.getmaxim.ai/bifrost/llm-cost-calculator/provider/openai/model/codex-auto-review
+  ["codex-auto-review", [.2, 1.2, null, .02]],
+]);
+// Client-side variant names, priced as the public model they are named after.
+const aliases = new Map<string, string>([
+  ["gemini-helium", "gemini-4-helium"],
+  ["gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen"],
+  ["gemini-4-argon-trial", "gemini-4-argon"],
+  ["gemini-4-argon-c", "gemini-4-argon"],
+  ["gemini-3.8-flash-n", "gemini-3.8-flash"],
+  ["gemini-3.8-flash-tiered", "gemini-3.8-flash"],
+  ["gemini-3.7-flash-control", "gemini-3.7-flash"],
+  ["gemini-3.7-flash-exp-a", "gemini-3.7-flash"],
+  ["gemini-3.7-flash-exp-b", "gemini-3.7-flash"],
+  ["gemini-3-flash-a", "gemini-3-flash-preview"],
+  ["claude-opus-4-6-thinking", "claude-opus-4-6"],
+  ["claude-haiku-4-5-20251001", "claude-haiku-4-5"],
 ]);
 const reviewed = "2026-12-13";
 const changes = new Map<string, [string, Rate][]>([
   ["gemini-3.8-flash", [["2027-01-01", [1.5, 7.5, null, .15]]]],
+  ["gemini-3.6-flash", [["2027-01-01", [1.5, 7.5, null, .15]]]],
+  ["gemini-4-argon", [["2026-12-01", [4, 20, null, .2]]]],
 ]);
 
 // Archive the exact rate inputs with each backup, independently of future deployments.
@@ -51,6 +81,7 @@ export function pricingSnapshot() {
     fields: ["input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens"],
     tier: "standard_short_context_shortest_write",
     rates: Object.fromEntries(rates), changes_utc: Object.fromEntries(changes),
+    aliases: Object.fromEntries(aliases),
     claude_effort_suffixes: ["low", "medium", "high", "max"],
   };
 }
@@ -58,7 +89,8 @@ export function pricingSnapshot() {
 export function estimate(row: Pick<ModelRow, "model_name" | "date" | "priceDay" | "input_tokens"
   | "output_tokens" | "cache_creation_tokens" | "cache_read_tokens" | "total_tokens">): number | null {
   const raw = row.model_name.toLowerCase();
-  const id = raw.startsWith("claude-") ? raw.replace(/-(low|medium|high|max)$/, "") : raw;
+  const base = raw.startsWith("claude-") ? raw.replace(/-(low|medium|high|max)$/, "") : raw;
+  const id = aliases.get(base) ?? base;
   let rate = rates.get(id);
   for (const [day, next] of changes.get(id) ?? []) if ((row.priceDay ?? row.date) >= day) rate = next;
   const counts = [row.input_tokens, row.output_tokens, row.cache_creation_tokens, row.cache_read_tokens];

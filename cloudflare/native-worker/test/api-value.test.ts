@@ -29,6 +29,22 @@ test("Claude 5.6 uses its published rates for every token class, with or without
     expect(estimate({...each, model_name:"claude-sonnet-5-6"+suffix})).toBe(29_900_000_000);
   }
 });
+test("previously unpriced models and client variants use their listed rates", () => {
+  const usage = {...row, cache_creation_tokens:0, total_tokens:3_000_000};
+  const at = (model_name: string, priceDay = "2026-12-13") => estimate({...usage, model_name, priceDay});
+  expect(at("codex-auto-review")).toBe(1_420_000_000);
+  expect(at("gemini-4-helium")).toBe(9_075_000_000);
+  expect(at("gemini-3.1-pro-preview")).toBe(14_200_000_000);
+  expect(at("deepseek-v4-pro")).toBe(5_324_000_000);
+  expect(at("gemini-4-argon-trial", "2026-11-30")).toBe(12_100_000_000);
+  expect(at("gemini-4-argon-trial", "2026-12-01")).toBe(24_200_000_000);
+  expect(at("gemini-3.8-flash-n", "2027-01-01")).toBe(at("gemini-3.8-flash", "2027-01-01"));
+  expect(at("gemini-3.7-flash-exp-a")).toBe(4_575_000_000);
+  expect(at("gemini-3-flash-a")).toBe(3_550_000_000);
+  expect(at("claude-haiku-4-5-20251001")).toBe(6_100_000_000);
+  expect(at("claude-opus-4-6-thinking")).toBe(30_500_000_000);
+  for (const model of ["gemini-pro-default", "qwen3.8-27b", "unknown"]) expect(at(model)).toBeNull();
+});
 test("rate boundary follows usage, prior unverified rates are flagged", () => {
   const flash = {...row, model_name:"gemini-3.8-flash", cache_creation_tokens:0, total_tokens:3_000_000};
   expect(estimate({...flash,priceDay:"2026-12-31"})).toBe(4_575_000_000);
