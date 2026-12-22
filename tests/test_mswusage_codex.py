@@ -1,12 +1,20 @@
 from __future__ import annotations
 
+import io
 import json
+import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
+from ai_usage_widget.cli import main
 from ai_usage_widget.mswusage_codex import build_report, read_local_codex_jsonl_lines
 
 
@@ -184,6 +192,169 @@ class TestMSWusageCodex(unittest.TestCase):
 
         self.assertEqual(lines, [])
         self.assertEqual(diagnostics["read_errors"], 1)
+
+    def test_cli_reads_only_the_selected_codex_home(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            for codex_home, total in ((home / ".codex", 100), (home / "codex-work", 17)):
+                sessions = codex_home / "sessions"
+                sessions.mkdir(parents=True)
+                (sessions / "rollout-session.jsonl").write_text(
+                    _token_event("2026-07-16T01:00:00Z", last_total=total, cumulative_total=total),
+                    encoding="utf-8",
+                )
+
+            output = io.StringIO()
+            with patch.dict(os.environ, {"HOME": str(home), "USERPROFILE": str(home)}), redirect_stdout(output):
+                code = main(["mswusage-codex", "--json", "--codex-home", "~/codex-work"])
+
+        self.assertEqual(code, 0)
+        report = json.loads(output.getvalue())
+        self.assertEqual(report["daily"][0]["total_tokens"], 17)
+        self.assertTrue(report["collector"]["scan_complete"])
+
+    def test_cli_reports_read_error_for_missing_or_unstructured_codex_home(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "rollout-stray.jsonl").write_text(
+                _token_event("2026-07-16T01:00:00Z", last_total=50, cumulative_total=50),
+                encoding="utf-8",
+            )
+            # A file named sessions does not qualify as a session directory.
+            (root / "sessions").touch()
+            for codex_home in (root / "missing", root):
+                with self.subTest(codex_home=codex_home):
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        code = main(["mswusage-codex", "--json", "--codex-home", str(codex_home)])
+                    self.assertEqual(code, 0)
+                    report = json.loads(output.getvalue())
+                    self.assertEqual(report["daily"], [])
+                    self.assertEqual(report["collector"]["counts"]["read_errors"], 1)
+                    self.assertFalse(report["collector"]["scan_complete"])
+
+    def test_reads_compressed_archives_and_prefers_plain_copy_during_compression(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sessions = root / "sessions"
+            archived = root / "archived_sessions"
+            sessions.mkdir()
+            archived.mkdir()
+            active = sessions / "rollout-active.jsonl"
+            active.write_text(
+                _token_event("2026-07-16T01:00:00Z", last_total=11, cumulative_total=11),
+                encoding="utf-8",
+            )
+            # This version would contribute extra usage if both physical copies were read.
+            (sessions / "rollout-active.jsonl.zst").write_bytes(self._compress(
+                _token_event("2026-07-16T01:05:00Z", last_total=99, cumulative_total=99)
+            ))
+            (archived / "rollout-archived.jsonl.zst").write_bytes(self._compress(
+                _token_event("2026-07-16T02:00:00Z", last_total=22, cumulative_total=22)
+            ))
+            diagnostics = {}
+            lines = read_local_codex_jsonl_lines(root, diagnostics=diagnostics)
+
+        report = build_report(lines, timezone="UTC", read_diagnostics=diagnostics)
+        self.assertEqual([row["total_tokens"] for row in report["hourly"]], [11, 22])
+        self.assertEqual(diagnostics, {"files_scanned": 2, "read_errors": 0})
+        self.assertTrue(report["collector"]["scan_complete"])
+
+    def test_incremental_scan_only_decompresses_recent_files_with_zstd_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archived = root / "archived_sessions"
+            archived.mkdir()
+            old = archived / "rollout-old.jsonl.zst"
+            recent = archived / "rollout-recent.jsonl.zst"
+            old.touch()
+            recent.touch()
+            cutoff = datetime.fromisoformat("2026-07-16T01:00:00+00:00")
+            os.utime(old, (cutoff.timestamp() - 1,) * 2)
+            os.utime(recent, (cutoff.timestamp(),) * 2)
+            event = _token_event("2026-07-16T01:00:00Z", last_total=11, cumulative_total=11)
+            with (
+                patch.dict(sys.modules, {"compression": None}),
+                patch("subprocess.run", return_value=subprocess.CompletedProcess(
+                    [], 0, stdout=event.encode(), stderr=b""
+                )) as run,
+            ):
+                diagnostics = {}
+                lines = read_local_codex_jsonl_lines(root, modified_since=cutoff, diagnostics=diagnostics)
+
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0], ["zstd", "-dc", "--", str(recent)])
+        self.assertGreater(run.call_args.kwargs["timeout"], 0)
+        self.assertEqual(lines[-1], event)
+        self.assertEqual(diagnostics, {"files_scanned": 1, "read_errors": 0})
+
+    def test_decompression_failures_are_counted_and_other_files_are_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sessions = root / "sessions"
+            sessions.mkdir()
+            (sessions / "rollout-a.jsonl.zst").write_bytes(b"invalid zstd stream")
+            (sessions / "rollout-b.jsonl").write_text(
+                _token_event("2026-07-16T01:00:00Z", last_total=11, cumulative_total=11),
+                encoding="utf-8",
+            )
+            errors = (
+                FileNotFoundError("zstd"),
+                subprocess.TimeoutExpired("zstd", 1),
+                subprocess.CalledProcessError(1, "zstd"),
+            )
+            for error in errors:
+                with self.subTest(error=type(error).__name__):
+                    with patch.dict(sys.modules, {"compression": None}), patch("subprocess.run", side_effect=error):
+                        diagnostics = {}
+                        lines = read_local_codex_jsonl_lines(root, diagnostics=diagnostics)
+                    report = build_report(lines, timezone="UTC", read_diagnostics=diagnostics)
+                    self.assertEqual(report["daily"][0]["total_tokens"], 11)
+                    self.assertEqual(diagnostics, {"files_scanned": 2, "read_errors": 1})
+                    self.assertFalse(report["collector"]["scan_complete"])
+
+    def test_invalid_zstd_stream_is_a_read_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sessions = root / "sessions"
+            sessions.mkdir()
+            (sessions / "rollout-broken.jsonl.zst").write_bytes(b"invalid zstd stream")
+            diagnostics = {}
+            lines = read_local_codex_jsonl_lines(root, diagnostics=diagnostics)
+
+        self.assertEqual(lines, [])
+        self.assertEqual(diagnostics, {"files_scanned": 1, "read_errors": 1})
+
+    def test_stdlib_decompression_error_is_reported_without_cli_fallback(self) -> None:
+        class ZstdError(Exception):
+            pass
+
+        decompress = Mock(side_effect=ZstdError("corrupt frame"))
+        zstd = SimpleNamespace(decompress=decompress, ZstdError=ZstdError)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sessions = root / "sessions"
+            sessions.mkdir()
+            (sessions / "rollout-broken.jsonl.zst").write_bytes(b"corrupt")
+            diagnostics = {}
+            with patch.dict(sys.modules, {"compression": SimpleNamespace(zstd=zstd)}), patch("subprocess.run") as run:
+                lines = read_local_codex_jsonl_lines(root, diagnostics=diagnostics)
+
+        decompress.assert_called_once_with(b"corrupt")
+        run.assert_not_called()
+        self.assertEqual(lines, [])
+        self.assertEqual(diagnostics, {"files_scanned": 1, "read_errors": 1})
+
+    def _compress(self, value: str) -> bytes:
+        try:
+            from compression import zstd
+        except ImportError:
+            if shutil.which("zstd") is None:
+                self.skipTest("Neither compression.zstd nor zstd is available")
+            return subprocess.run(
+                ["zstd", "-c"], input=value.encode(), capture_output=True, check=True, timeout=10,
+            ).stdout
+        return zstd.compress(value.encode())
 
     def test_build_report_buckets_token_count_events_by_local_hour(self) -> None:
         lines = (FIXTURES / "codex_token_count_sample.jsonl").read_text(encoding="utf-8").splitlines()

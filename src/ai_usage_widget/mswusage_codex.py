@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import subprocess
 from collections.abc import Iterable
 from datetime import datetime, timezone as dt_timezone
 from pathlib import Path
@@ -115,7 +116,10 @@ def read_local_codex_jsonl_lines(
     modified_since: datetime | None = None,
     diagnostics: dict | None = None,
 ) -> list[str]:
-    codex_roots = _codex_roots(root, include_archived=include_archived)
+    codex_home = Path(root) if root is not None else Path.home() / ".codex"
+    codex_roots = [codex_home / "sessions"]
+    if include_archived:
+        codex_roots.append(codex_home / "archived_sessions")
     cutoff = modified_since.timestamp() if modified_since is not None else None
 
     lines: list[str] = []
@@ -123,21 +127,30 @@ def read_local_codex_jsonl_lines(
     read_errors = 0
     roots_found = 0
     for codex_root in codex_roots:
-        if not codex_root.exists():
+        if not codex_root.is_dir():
             continue
         roots_found += 1
-        for path in sorted(codex_root.glob("**/*.jsonl")):
-            if not path.is_file():
+        plain_files_read: set[Path] = set()
+        for path in sorted(codex_root.glob("**/*.jsonl*")):
+            compressed = path.name.endswith(".jsonl.zst")
+            if not (compressed or path.name.endswith(".jsonl")):
+                continue
+            # During compression both names may exist. The plain file sorts first.
+            if compressed and path.with_suffix("") in plain_files_read:
                 continue
             try:
+                if not path.is_file():
+                    continue
                 if cutoff is not None and path.stat().st_mtime < cutoff:
                     continue
                 files_scanned += 1
+                content = _read_zstd_text(path) if compressed else path.read_text(encoding="utf-8")
                 lines.append(json.dumps({"type": "mswusage_file_boundary"}, separators=(",", ":")))
-                lines.extend(path.read_text(encoding="utf-8").splitlines())
-            except (OSError, UnicodeDecodeError):
+                lines.extend(content.splitlines())
+                if not compressed:
+                    plain_files_read.add(path)
+            except (OSError, UnicodeDecodeError, subprocess.SubprocessError):
                 read_errors += 1
-                continue
     if roots_found == 0:
         read_errors += 1
     if diagnostics is not None:
@@ -145,22 +158,22 @@ def read_local_codex_jsonl_lines(
     return lines
 
 
-def _codex_roots(root: Path | None, *, include_archived: bool) -> list[Path]:
-    if root is not None:
-        root = Path(root)
-        sessions = root / "sessions"
-        archived = root / "archived_sessions"
-        if sessions.exists() or archived.exists():
-            roots = [sessions]
-            if include_archived:
-                roots.append(archived)
-            return roots
-        return [root]
-    codex_home = Path.home() / ".codex"
-    roots = [codex_home / "sessions"]
-    if include_archived:
-        roots.append(codex_home / "archived_sessions")
-    return roots
+def _read_zstd_text(path: Path) -> str:
+    try:
+        from compression import zstd
+    except ImportError:
+        result = subprocess.run(
+            ["zstd", "-dc", "--", str(path)],
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        return result.stdout.decode("utf-8")
+
+    try:
+        return zstd.decompress(path.read_bytes()).decode("utf-8")
+    except zstd.ZstdError as exc:
+        raise OSError("Invalid Codex zstd log") from exc
 
 
 def _parse_events(jsonl_lines: Iterable[str], tz, *, since: datetime | None = None) -> tuple[list[dict], dict, dict]:
