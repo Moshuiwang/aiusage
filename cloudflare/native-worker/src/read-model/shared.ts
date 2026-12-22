@@ -39,6 +39,7 @@ type ModelRow = {
   input_tokens: number;
   output_tokens: number;
   cache_creation_tokens: number;
+  cache_creation_1h_tokens?: number;
   cache_read_tokens: number;
   total_tokens: number;
   cost: number | null;

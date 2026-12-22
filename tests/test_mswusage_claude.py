@@ -20,6 +20,71 @@ FORBIDDEN_MARKERS = [
 
 
 class TestMSWusageClaude(unittest.TestCase):
+    def test_hourly_and_daily_model_breakdowns_keep_only_the_latest_cache_split(self) -> None:
+        def event(minute: int, model: str, **extra: object) -> str:
+            return json.dumps({
+                "type": "assistant",
+                "timestamp": f"2026-06-05T01:{minute:02}:00Z",
+                "message": {
+                    "id": model,
+                    "model": model,
+                    "usage": {
+                        "input_tokens": 10, "output_tokens": 5,
+                        "cache_creation_input_tokens": 20, "cache_read_input_tokens": 7,
+                        **extra,
+                    },
+                },
+            })
+
+        split = "cache_creation_1h_tokens"
+        report = build_report([
+            event(4, "claude-opus", cache_creation={"ephemeral_1h_input_tokens": 8}),
+            event(1, "claude-opus", cache_creation={"ephemeral_1h_input_tokens": 15}),
+            event(2, "claude-sonnet", cache_creation={"ephemeral_1h_input_tokens": 99}),
+            event(3, "claude-haiku", cache_creation={"ephemeral_1h_input_tokens": -5}),
+        ], timezone="UTC")
+        self.assertEqual(report["collector"]["counts"]["exact_duplicate"], 1)
+        for period in ("hourly", "daily"):
+            with self.subTest(period=period):
+                bucket, = report[period]
+                self.assertEqual(bucket["event_count"], 3)
+                self.assertEqual(bucket["cache_creation_tokens"], 60)
+                self.assertEqual(bucket["total_tokens"], 126)
+                self.assertNotIn(split, bucket)
+                models = {row["model"]: row for row in bucket["model_breakdowns"]}
+                self.assertEqual(models["claude-opus"].get(split), 8)
+                self.assertEqual(models["claude-sonnet"].get(split), 20)
+                self.assertNotIn(split, models["claude-haiku"])
+                for row in models.values():
+                    self.assertEqual(row["cache_creation_tokens"], 20)
+                    self.assertEqual(row["total_tokens"], 42)
+
+    def test_missing_or_zero_cache_split_keeps_identical_report_bytes(self) -> None:
+        usage = {"input_tokens": 10, "cache_creation_input_tokens": 20}
+        row = {
+            "type": "assistant", "timestamp": "2026-06-05T01:00:00Z",
+            "message": {"model": "claude-opus", "usage": usage},
+        }
+        now = datetime.fromisoformat("2026-06-05T02:00:00+00:00")
+        baseline = build_report([json.dumps(row)], timezone="UTC", now=now)
+        self.assertNotIn("cache_creation_1h_tokens", json.dumps(baseline))
+        for cache_creation in (None, [], {"ephemeral_5m_input_tokens": 20}, {"ephemeral_1h_input_tokens": 0}):
+            with self.subTest(cache_creation=cache_creation):
+                usage["cache_creation"] = cache_creation
+                report = build_report([json.dumps(row)], timezone="UTC", now=now)
+                self.assertEqual(json.dumps(report), json.dumps(baseline))
+
+    def test_cache_split_does_not_change_fallback_event_identity(self) -> None:
+        row = {
+            "type": "assistant", "timestamp": "2026-06-05T01:00:00Z",
+            "message": {"model": "claude-opus", "usage": {"cache_creation_input_tokens": 20}},
+        }
+        original = json.dumps(row)
+        row["message"]["usage"]["cache_creation"] = {"ephemeral_1h_input_tokens": 8}
+        report = build_report([original, json.dumps(row)], timezone="UTC")
+        self.assertEqual(report["collector"]["counts"]["exact_duplicate"], 1)
+        self.assertEqual(report["hourly"][0]["model_breakdowns"][0].get("cache_creation_1h_tokens"), 8)
+
     def test_explicit_coverage_excludes_older_events_from_report(self) -> None:
         def event(timestamp: str, message_id: str, total: int) -> str:
             return json.dumps({

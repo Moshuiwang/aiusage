@@ -14,18 +14,50 @@ function plan(db: D1Database, provider: string, account: string, name: string, f
 function fact(
   db: D1Database, id: string, source: string, provider: string, start: string, end: string,
   tokens = 100, model = "gpt-6-sol", modelTokens = tokens, agent = "codex",
+  cacheCreation = 0, metadata: string | null = null,
 ) {
   return [
     db.prepare(`INSERT INTO usage_hourly_facts (
       fact_id, source_id, machine_id, os_user, ai_provider, ai_account_id, agent, client, window_start, window_end,
-      timezone, input_tokens, total_tokens, attribution_confidence, provenance, first_seen_at, last_seen_at
-    ) VALUES (?, ?, ?, 'test', ?, 'unconfirmed', ?, ?, ?, ?, 'UTC', ?, ?, 'unconfirmed', 'mswusage', ?, ?)`)
-      .bind(id, source, source, provider, agent, agent, start, end, tokens, tokens, end, end),
+      timezone, input_tokens, cache_creation_tokens, total_tokens, attribution_confidence, provenance, first_seen_at, last_seen_at
+    ) VALUES (?, ?, ?, 'test', ?, 'unconfirmed', ?, ?, ?, ?, 'UTC', ?, ?, ?, 'unconfirmed', 'mswusage', ?, ?)`)
+      .bind(id, source, source, provider, agent, agent, start, end, tokens - cacheCreation, cacheCreation, tokens, end, end),
     db.prepare(`INSERT INTO usage_hourly_models (
-      fact_id, model, input_tokens, total_tokens, first_seen_at, last_seen_at
-    ) VALUES (?, ?, ?, ?, ?, ?)`).bind(id, model, modelTokens, modelTokens, end, end),
+      fact_id, model, input_tokens, cache_creation_tokens, total_tokens, metadata_json, first_seen_at, last_seen_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).bind(id, model, modelTokens - cacheCreation, cacheCreation, modelTokens, metadata, end, end),
   ];
 }
+
+test("plan value clamps each hour's 1h writes and treats missing or invalid metadata as 5m writes", async () => {
+  await withWorker({ now }, async ({ db, fetchRaw }) => {
+    const day = "2026-12-14";
+    const at = (hour: number) => `${day}T${String(hour).padStart(2, "0")}:00:00Z`;
+    const metadata = [
+      '{"cache_creation_1h_tokens":40}',
+      null,
+      '{broken',
+      '{"cache_creation_1h_tokens":150}',
+      '{"cache_creation_1h_tokens":-25}',
+      '{"cache_creation_1h_tokens":"95"}',
+      '{"cache_creation_1h_tokens":99.5}',
+      '{"cache_creation_1h_tokens":true}',
+      '{}',
+    ];
+    await db.batch([
+      observation(db, "laptop", "claude", "account", at(0), now),
+      plan(db, "claude", "account", "pro", at(0), now),
+      ...metadata.flatMap((json, hour) =>
+        fact(db, `cache-${hour}`, "laptop", "claude", at(hour), at(hour + 1),
+          100, "claude-opus-5", 100, "claude", 100, json)),
+    ]);
+    const response = await fetchRaw({ method: "GET", path: "/api/plan-value", auth: true });
+    expect(response.status).toBe(200);
+    expect(JSON.parse(response.body.toString()).accounts).toEqual([
+      expect.objectContaining({ id: "account", days: [{ day, nano: 6_150_000, tokens: 900, priced: 900 }] }),
+    ]);
+    expect(response.body.toString()).not.toContain("cache_creation_1h_tokens");
+  });
+});
 
 test("GET /api/plan-value authenticates and values eligible UTC hours once across devices and plans", async () => {
   await withWorker({ now }, async ({ db, fetchRaw }) => {

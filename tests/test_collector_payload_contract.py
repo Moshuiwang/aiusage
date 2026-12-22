@@ -280,6 +280,16 @@ MSWUSAGE_CLAUDE_STDOUT = json.dumps(
                 "total_tokens": 5390,
                 "event_count": 20,
                 "session_count": 3,
+                "model_breakdowns": [{
+                    "model": "claude-sonnet-4-6",
+                    "input_tokens": 1000,
+                    "output_tokens": 300,
+                    "cache_creation_tokens": 90,
+                    "cache_creation_1h_tokens": 35,
+                    "cache_read_tokens": 4000,
+                    "reasoning_output_tokens": 0,
+                    "total_tokens": 5390,
+                }],
             },
             {
                 "hour": "2026-06-05T09:00:00+08:00",
@@ -918,6 +928,19 @@ class TestCollectorPayloadContractFixture(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 leaked = _find_forbidden_markers(self.by_name[scenario]["payload"], "payload")
                 self.assertEqual(leaked, [], "payload 里出现了原始日志目录形态的字符串")
+
+    def test_only_claude_facts_carry_the_cache_write_split(self) -> None:
+        for name in (OK_SCENARIO, PARTIAL_SCENARIO):
+            with self.subTest(scenario=name):
+                for fact in self.by_name[name]["payload"]["usage_hourly_facts"]:
+                    self.assertNotIn("cache_creation_1h_tokens", fact)
+                    if fact["agent"] != "claude":
+                        self.assertNotIn("cache_creation_1h_tokens", json.dumps(fact))
+                        continue
+                    model, = fact["model_breakdowns"]
+                    self.assertEqual(model["cache_creation_1h_tokens"], 35)
+                    for field in ("input_tokens", "output_tokens", "cache_creation_tokens", "cache_read_tokens", "total_tokens"):
+                        self.assertEqual(model[field], fact["usage"][field])
 
     # --- 内部工具 -----------------------------------------------------------
 

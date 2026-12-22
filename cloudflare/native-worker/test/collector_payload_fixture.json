@@ -364,6 +364,18 @@
               "mode": "incremental"
             }
           },
+          "model_breakdowns": [
+            {
+              "cache_creation_1h_tokens": 35,
+              "cache_creation_tokens": 90,
+              "cache_read_tokens": 4000,
+              "input_tokens": 1000,
+              "model": "claude-sonnet-4-6",
+              "output_tokens": 300,
+              "reasoning_output_tokens": 0,
+              "total_tokens": 5390
+            }
+          ],
           "provenance": "mswusage_claude_assistant_usage",
           "sensitive_payload": false,
           "session_count": 3,
@@ -743,6 +755,18 @@
               "mode": "incremental"
             }
           },
+          "model_breakdowns": [
+            {
+              "cache_creation_1h_tokens": 35,
+              "cache_creation_tokens": 90,
+              "cache_read_tokens": 4000,
+              "input_tokens": 1000,
+              "model": "claude-sonnet-4-6",
+              "output_tokens": 300,
+              "reasoning_output_tokens": 0,
+              "total_tokens": 5390
+            }
+          ],
           "provenance": "mswusage_claude_assistant_usage",
           "sensitive_payload": false,
           "session_count": 3,
