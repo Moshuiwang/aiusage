@@ -5,7 +5,7 @@ import json
 import unittest
 import io
 import urllib.error
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from typing import Any, Dict
 
 from dataclasses import replace
@@ -14,8 +14,10 @@ from pathlib import Path
 
 from ai_usage_widget import version_contract
 from ai_usage_widget.account_fingerprint import compute_account_fingerprint
+from ai_usage_widget.collector_launch import cli_command
 from ai_usage_widget.config import DeviceConfig
 from ai_usage_widget.models import CommandResult
+from ai_usage_widget.mswusage_codex import build_report as build_codex_report
 from ai_usage_widget.pusher import (
     DevicePusher,
     IngestHTTPClient,
@@ -163,6 +165,107 @@ class TestDevicePusherFakeHTTP(unittest.TestCase):
         self.assertEqual(http_client.last_json["usage_daily"][0]["modelsUsed"], ["opus"])
         self.assertEqual(http_client.last_json["ccusage_session_report"]["session"], [])
         self.assertEqual(http_client.last_json["mswusage_codex_hourly_report"]["source"], "mswusage_codex")
+
+    def test_default_collector_argv_is_unchanged(self) -> None:
+        executor = FakeExecutor(CommandResult(stdout="{}", exit_code=0))
+        http_client = FakeHTTPClient(status_code=200, response_data={"status": "accepted"})
+
+        DevicePusher(self.config, executor=executor, http_client=http_client).push()
+
+        timezone_argv = ["--json", "--timezone", "Asia/Shanghai"]
+        ledger_argv = [*timezone_argv, "--mode", "incremental", "--lookback-hours", "48"]
+        self.assertEqual(executor.calls, [
+            ["ccusage", "daily", *timezone_argv],
+            ["ccusage", "session", *timezone_argv],
+            cli_command("mswusage-codex", *ledger_argv),
+            cli_command("mswusage-claude", *ledger_argv),
+            cli_command("mswusage-antigravity", *ledger_argv),
+        ])
+
+    def test_second_codex_source_only_collects_and_sends_codex_usage(self) -> None:
+        self.config.source_id = "mac-codex-work"
+        self.config.codex_home = str(Path.cwd() / "synthetic-codex-home")
+        report = build_codex_report(
+            (FIXTURES / "codex_token_count_sample.jsonl").read_text(encoding="utf-8").splitlines(),
+            timezone="Asia/Shanghai",
+        )
+        executor = FakeExecutor(CommandResult(stdout=json.dumps(report), exit_code=0))
+        http_client = FakeHTTPClient(status_code=200, response_data={"status": "accepted"})
+
+        codex_reader = Mock(return_value="fp-codex-work")
+        with patch.dict("ai_usage_widget.pusher._ACCOUNT_FINGERPRINT_READERS", {"codex": codex_reader}):
+            result = DevicePusher(self.config, executor=executor, http_client=http_client).push()
+
+        codex_reader.assert_not_called()
+        self.assertTrue(result["success"])
+        self.assertEqual(executor.calls, [cli_command(
+            "mswusage-codex", "--json", "--timezone", "Asia/Shanghai",
+            "--mode", "incremental", "--lookback-hours", "48", "--codex-home", self.config.codex_home,
+        )])
+        payload = http_client.last_json
+        self.assertEqual(payload["source_id"], "mac-codex-work")
+        self.assertEqual(payload["collection_status"], "ok")
+        self.assertEqual(payload["usage_daily"], [])
+        self.assertEqual(payload["mswusage_codex_hourly_report"]["daily"], report["daily"])
+        self.assertEqual({fact["agent"] for fact in payload["usage_hourly_facts"]}, {"codex"})
+        self.assertEqual({run["agent"] for run in payload["usage_ledger_runs"]}, {"codex"})
+        self.assertNotIn("account_observations", payload)
+        self.assertNotIn("ccusage", json.dumps(payload))
+        self.assertNotIn("claude", json.dumps(payload))
+        self.assertNotIn("antigravity", json.dumps(payload))
+
+    def test_second_codex_source_uses_only_explicit_codex_fingerprint_source(self) -> None:
+        self.config.codex_home = str(Path.cwd() / "synthetic-codex-home")
+        codex_reader = Mock(return_value="fp-codex-work")
+        claude_reader = Mock(return_value="fp-claude")
+        self.config.account_fingerprint_sources = {
+            "codex": str(Path.cwd() / "explicit-fingerprint-source.json"),
+            "claude": str(Path.cwd() / "unused-claude-source.json"),
+        }
+        report = build_codex_report([], timezone="Asia/Shanghai")
+        executor = FakeExecutor(CommandResult(stdout=json.dumps(report), exit_code=0))
+        http_client = FakeHTTPClient(status_code=200, response_data={"status": "accepted"})
+        with patch.dict("ai_usage_widget.pusher._ACCOUNT_FINGERPRINT_READERS", {
+            "codex": codex_reader, "claude": claude_reader,
+        }):
+            DevicePusher(self.config, executor=executor, http_client=http_client).push()
+
+        codex_reader.assert_called_once_with(self.config.account_fingerprint_sources["codex"])
+        claude_reader.assert_not_called()
+        observations = http_client.last_json["account_observations"]
+        self.assertEqual([(row["provider"], row["account_fingerprint"]) for row in observations], [
+            ("codex", "fp-codex-work"),
+        ])
+
+    def test_second_codex_source_reports_ledger_failures_as_source_status(self) -> None:
+        self.config.codex_home = str(Path.cwd() / "synthetic-codex-home")
+        report = build_codex_report([], timezone="Asia/Shanghai", read_diagnostics={"read_errors": 1})
+        failures = (
+            (CommandResult(exit_code=1, error_type="timeout", error_message=self.config.codex_home), "timeout"),
+            (CommandResult(stdout="{", exit_code=0), "invalid_json"),
+            (CommandResult(stdout="{}", exit_code=0), "invalid_report"),
+            (CommandResult(stdout="", exit_code=0), "invalid_report"),
+            (CommandResult(stdout=json.dumps(report), exit_code=0), "incomplete_scan"),
+        )
+        for codex_result, error_type in failures:
+            with self.subTest(error_type=error_type):
+                executor = FakeExecutor(codex_result)
+                http_client = FakeHTTPClient(status_code=200, response_data={"status": "accepted"})
+                pusher = DevicePusher(self.config, executor=executor, http_client=http_client)
+                with patch.object(pusher, "_push_source_status", wraps=pusher._push_source_status) as status:
+                    result = pusher.push()
+
+                status.assert_called_once()
+                self.assertTrue(result["success"])
+                self.assertNotEqual(result["collection_status"], "ok")
+                payload = http_client.last_json
+                self.assertEqual(payload["collection_status"], result["collection_status"])
+                self.assertEqual(payload["error_type"], error_type)
+                self.assertEqual(payload["usage_daily"], [])
+                self.assertNotIn("mswusage_codex_hourly_report", payload)
+                self.assertNotIn("usage_hourly_facts", payload)
+                self.assertNotIn(self.config.codex_home, json.dumps(payload))
+                self.assertEqual(len(executor.calls), 1)
 
     def test_pusher_adds_mswusage_codex_report_and_drift_status(self) -> None:
         daily_stdout = '{"daily": [{"period": "2026-06-05", "agent": "codex", "inputTokens": 100, "outputTokens": 20, "cacheReadTokens": 30, "totalTokens": 150}]}'

@@ -113,6 +113,7 @@ class DeviceConfig:
     #: 本地 outbox（#73）。``None`` = 这台设备从未启用过，走原来的直推路径，行为零变化。
     #: 存在但 ``enabled=False`` = 已回退到直推，pusher 会先确认磁盘上没有未排空的数据。
     outbox: Optional[OutboxConfig] = None
+    codex_home: Optional[str] = None
 
 
 def validate_device_config(data: Dict[str, Any]) -> DeviceConfig:
@@ -154,6 +155,19 @@ def validate_device_config(data: Dict[str, Any]) -> DeviceConfig:
             if is_ip_literal(machine):
                 machine = "Mac"
 
+    codex_home = None
+    if "codex_home" in data:
+        path = data["codex_home"]
+        if not isinstance(path, str) or not path.strip():
+            raise ConfigError("config.codex_home must be a non-empty string")
+        try:
+            expanded = Path(path).expanduser()
+        except RuntimeError:
+            raise ConfigError("config.codex_home could not be expanded") from None
+        if not expanded.is_absolute():
+            raise ConfigError("config.codex_home must be an absolute path")
+        codex_home = str(expanded)
+
     return DeviceConfig(
         schema_version=int(data.get("schema_version", 1)),
         source_id=str(data["source_id"]),
@@ -173,6 +187,7 @@ def validate_device_config(data: Dict[str, Any]) -> DeviceConfig:
             else None
         ),
         outbox=_parse_outbox(data.get("outbox")),
+        codex_home=codex_home,
     )
 
 

@@ -273,8 +273,23 @@ class DevicePusher:
 
     def push(self) -> Dict[str, Any]:
         """执行本地采集并主动将 daily usage payload 推送至 HTTP Ingest Server。"""
-        ccusage = self._collect_ccusage()
+        if self.config.codex_home is None:
+            ccusage = self._collect_ccusage()
+        else:
+            ccusage = _CcusageCollection(
+                data={}, usage_daily=[], failure=None, daily_available=False, session_report=None,
+            )
         mswusage = self._collect_mswusage(ccusage.data)
+
+        if self.config.codex_home is not None:
+            if mswusage.codex_report is None:
+                error_type = (mswusage.codex_status or {}).get("error_type", "invalid_report")
+                return self._push_source_status(error_type, error_type, "Codex ledger collection failed")
+            collector = mswusage.codex_report.get("collector")
+            if not isinstance(collector, dict) or collector.get("scan_complete") is not True:
+                return self._push_source_status(
+                    "incomplete_scan", "incomplete_scan", "Codex ledger scan did not complete",
+                )
 
         ledger_collection_available = (
             mswusage.codex_report is not None
@@ -376,12 +391,15 @@ class DevicePusher:
             mswusage_argv.extend(["--lookback-hours", f"{self.ledger_lookback_hours:g}"])
         elif self.ledger_coverage_start:
             mswusage_argv.extend(["--coverage-start", self.ledger_coverage_start])
+        if self.config.codex_home is not None:
+            mswusage_argv.extend(["--codex-home", self.config.codex_home])
         mswusage_res = self.executor(mswusage_argv, float(self.config.timeout_seconds))
         if mswusage_res.ok and mswusage_res.stdout:
             try:
                 report = json.loads(mswusage_res.stdout)
                 if _is_mswusage_codex_report(report):
-                    report["drift"] = _codex_hourly_drift(ccusage_data, report)
+                    if self.config.codex_home is None:
+                        report["drift"] = _codex_hourly_drift(ccusage_data, report)
                     mswusage_codex_hourly_report = report
             except json.JSONDecodeError:
                 codex_hourly_status = {
@@ -395,6 +413,13 @@ class DevicePusher:
                 "status": "unavailable",
                 "error_type": mswusage_res.error_type or "command_failed",
             }
+
+        if self.config.codex_home is not None:
+            return _MswusageCollection(
+                codex_report=mswusage_codex_hourly_report,
+                codex_status=codex_hourly_status,
+                claude_report=None,
+            )
 
         mswusage_claude_report = None
         claude_argv = cli_command(
@@ -959,6 +984,8 @@ def _account_observations(config: DeviceConfig, observed_at: str) -> list[dict[s
     """
     observations: list[dict[str, Any]] = []
     for provider_key in _ACCOUNT_FINGERPRINT_READERS:
+        if config.codex_home is not None and provider_key != "codex":
+            continue
         account_fp = _resolve_account_fingerprint(config, provider_key)
         if not account_fp:
             continue

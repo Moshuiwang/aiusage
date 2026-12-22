@@ -229,6 +229,7 @@ def _build_parser() -> argparse.ArgumentParser:
     mswusage_codex_parser.add_argument("--mode", choices=["incremental", "full-rescan"], default="full-rescan")
     mswusage_codex_parser.add_argument("--lookback-hours", type=float, default=48.0)
     mswusage_codex_parser.add_argument("--coverage-start", default=None)
+    mswusage_codex_parser.add_argument("--codex-home", type=Path, help="Read sessions from this Codex home")
     mswusage_codex_parser.add_argument("--no-include-archived", action="store_true", help="Skip archived Codex sessions")
 
     mswusage_claude_parser = subparsers.add_parser(
@@ -530,6 +531,7 @@ def _run_mswusage_codex(args) -> int:
             since = _usage_ledger_since(args.mode, args.lookback_hours, now)
             read_diagnostics: dict[str, int] = {}
             lines = read_local_codex_jsonl_lines(
+                root=args.codex_home.expanduser() if args.codex_home is not None else None,
                 include_archived=not args.no_include_archived,
                 modified_since=since,
                 diagnostics=read_diagnostics,
@@ -544,7 +546,7 @@ def _run_mswusage_codex(args) -> int:
                 read_diagnostics=read_diagnostics,
                 coverage_start=_optional_datetime(args.coverage_start),
             )
-        except (OSError, ValueError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
         print(json.dumps(report, ensure_ascii=False, sort_keys=True))

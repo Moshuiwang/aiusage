@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import unittest
+from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
@@ -32,6 +33,23 @@ class TestDeviceConfig(unittest.TestCase):
                 cfg = validate_device_config(data)
                 self.assertIsInstance(cfg, DeviceConfig)
                 self.assertEqual(cfg.platform, p if p != "mac" else "darwin")
+
+    def test_codex_home_defaults_to_none_when_omitted(self) -> None:
+        self.assertIsNone(validate_device_config(self.fixtures["linux"]).codex_home)
+
+    def test_codex_home_accepts_absolute_paths_and_expands_tilde(self) -> None:
+        absolute_home = Path.cwd() / "synthetic-codex-home"
+        for value in (str(absolute_home), "~/synthetic-codex-home"):
+            with self.subTest(value=value), patch.dict(os.environ, {
+                "HOME": str(Path.cwd()), "USERPROFILE": str(Path.cwd()),
+            }):
+                config = validate_device_config(dict(self.fixtures["linux"], codex_home=value))
+                self.assertEqual(config.codex_home, str(absolute_home))
+
+    def test_codex_home_rejects_invalid_paths(self) -> None:
+        for value in (None, 17, False, [], "", "  ", "relative/home", "x/~/codex"):
+            with self.subTest(value=value), self.assertRaisesRegex(ConfigError, "codex_home"):
+                validate_device_config(dict(self.fixtures["linux"], codex_home=value))
 
     def test_machine_name_can_differ_from_network_host(self) -> None:
         """验证展示用原始机器名可以独立于网络 host/domain"""

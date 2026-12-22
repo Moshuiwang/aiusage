@@ -86,6 +86,24 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
   uv tool install / pip 的已安装包（版本可追溯）。
 - 自动升级暂不开启（#106/D7 决策）：升级 = 重跑一条 `uv tool install ...@新tag`。
 
+### 同一系统用户的两个 Codex 账号
+
+主账号继续使用原来的设备配置。把它另存为 `device-codex-work.json`，保留服务器和设备设置，更新下面的字段，为第二个账号使用独立的 `source_id`。
+
+```json
+{
+  "source_id": "mac-codex-work",
+  "codex_home": "~/.codex-work",
+  "account_fingerprint_sources": {
+    "codex": "~/.codex-work/auth.json"
+  }
+}
+```
+
+`codex_home` 指向第二个账号实际使用的 `CODEX_HOME`，其中需要有 `sessions` 或 `archived_sessions` 目录。设置后，这份配置只上报这个 Codex 账号的用量。账号指纹路径可按需显式填写。若复制的配置含有 `ai_accounts.codex`，请改为第二个账号的信息或删除该项。
+
+用 `ai-usage-widget push --config device-codex-work.json` 上报。若启用了本地 outbox，请给第二份配置设置独立的 `outbox.path`。定时采集时，也请使用独立的任务和锁文件。
+
 ## Claude Code 云端会话用量上报（#207 采集侧）
 
 云端会话是临时容器，会话结束日志即被回收，所以在会话内由 Stop hook 增量推送（并由 SessionEnd hook 补推尾段）。你需要做两件事：
