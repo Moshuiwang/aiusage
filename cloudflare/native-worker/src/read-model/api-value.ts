@@ -20,6 +20,9 @@ const rates = new Map<string, Rate>([
   ["gpt-5.6-terra", [2, 12, null, .2]],
   ["claude-fable-5-2", [8, 40, 10, .2]],
   ["claude-fable-5-1", [10, 50, 12.5, .25]],
+  // Claude 5.6 rates checked 2026-12-22.
+  ["claude-opus-5-6", [4, 20, 5, .2]],
+  ["claude-sonnet-5-6", [2, 10, 2.5, .1]],
   ["claude-opus-5-5", [4, 20, 5, .2]],
   ["claude-sonnet-5-5", [2, 10, 2.5, .1]],
   ["claude-haiku-5-5", [.1, .5, .125, .01]],
