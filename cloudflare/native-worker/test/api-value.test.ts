@@ -22,6 +22,13 @@ test("model identity cannot reassign a subscription or overstate usage", () => {
   expect(estimate({...row, model_name:"unlisted"})).toBeNull();
   expect(estimate({...row, total_tokens: 3})).toBeNull();
 });
+test("Claude 5.6 uses its published rates for every token class, with or without an effort suffix", () => {
+  const each = {...row, input_tokens:1_000_000, output_tokens:2_000_000, cache_creation_tokens:3_000_000, cache_read_tokens:4_000_000, total_tokens:10_000_000};
+  for (const suffix of ["", "-high"]) {
+    expect(estimate({...each, model_name:"claude-opus-5-6"+suffix})).toBe(59_800_000_000);
+    expect(estimate({...each, model_name:"claude-sonnet-5-6"+suffix})).toBe(29_900_000_000);
+  }
+});
 test("rate boundary follows usage, prior unverified rates are flagged", () => {
   const flash = {...row, model_name:"gemini-3.8-flash", cache_creation_tokens:0, total_tokens:3_000_000};
   expect(estimate({...flash,priceDay:"2026-12-31"})).toBe(4_575_000_000);
